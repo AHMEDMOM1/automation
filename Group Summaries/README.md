@@ -1,79 +1,51 @@
 # WhatsApp University Digest Bot
 
-On-demand Telegram bot that fetches WhatsApp group messages, filters for **Al-Furat University** content, generates language-aware summaries via **Gemini**, and sends per-group digests back to Telegram.
+On-demand & scheduled Telegram bot that fetches WhatsApp group messages via **Selenium (WhatsApp Web)**, filters for **Al-Furat University** content (with thread-context linking and Arabic/Turkish/English normalization), generates Arabic summaries via **FreeLLMAPI**, and delivers formatted RTL digests to Telegram.
 
 ## Architecture
 
 ```
-Layer 1 — Directive     (Againt.md)         SOP + IO + edge cases
-Layer 2 — Orchestration (orchestration/)    Pipeline routing & retries
-Layer 3 — Execution     (execution/)        Deterministic scripts
+Layer 1 — Entry Point   (bot.py)                       Telegram UI, auth guard & daily scheduler
+Layer 2 — Orchestration (orchestration/)               Time window + pipeline routing & retention
+Layer 3 — Execution     (execution/)                   Selenium scraper, filter, FreeLLMAPI, Telegram
 ```
 
-## Quick Start
-
-### 1. Prerequisites
-- Python 3.11+
-- A Telegram bot token (from [@BotFather](https://t.me/BotFather))
-- WhatsApp Business Cloud API credentials
-- Gemini API key
-
-### 2. Install
-```bash
-pip install -r requirements.txt
-```
-
-### 3. Configure
-```bash
-cp .env.example .env
-# Edit .env with your tokens, group map, and preferences
-```
-
-### 4. Run
-```bash
-python bot.py
-```
-
-### 5. Use
-Send commands to your Telegram bot:
+## Telegram Commands
 
 | Command | Description |
 |---------|-------------|
-| `/start` | Welcome message & help |
-| `/furat_digest` | Last 24 hours |
-| `/furat_digest 48h` | Last 48 hours |
-| `/furat_digest since_last` | Since previous digest |
-| `/furat_digest 2026-02-18 00:00 -> 2026-02-19 12:00` | Custom range |
+| `/start` | Welcome message & interactive Arabic group selector |
+| `/furat_digest` | Select groups & summarize last 24 hours |
+| `/furat_digest 48h` | Summarize last 48 hours |
+| `/furat_digest since_last` | Incremental summary since each group's last processed digest |
+| `/furat_digest all` | Summarize all scraped messages without time cut-off |
+| `/furat_digest 2026-02-18 00:00 -> 2026-02-19 12:00` | Custom time range |
+| `/last` | Show the latest saved digest instantly without launching Chrome |
+| `/status` | Inspect FreeLLMAPI status, WhatsApp session, and per-group state |
+| `/login_wa` | Verify WhatsApp Web session or send QR screenshot to Telegram |
+| `/myid` | Display your Telegram Chat ID |
 
-## Project Structure
+## Local Windows Quick Start
 
+1. Create a virtual environment and install dependencies:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+2. Copy `.env.example` to `.env` and fill in `TELEGRAM_BOT_TOKEN`, `WHATSAPP_GROUP_NAMES`, and `FREELLMAPI_API_KEY`.
+3. Make sure **FreeLLMAPI Desktop** (default `http://127.0.0.1:31415/v1`) is running, then launch the bot:
+   ```powershell
+   .\.venv\Scripts\python.exe bot.py
+   ```
+
+## Cloud Deployment — Azure for Students (Docker Compose)
+
+The [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml) bundle **FreeLLMAPI** + **Headless Chromium** + **Telegram Bot** with persistent volumes (`./data/`), swap support, and personal-only access control (`REQUIRE_ALLOWED_CHAT_IDS=true`).
+
+See [`deploy/AZURE_DEPLOY.md`](deploy/AZURE_DEPLOY.md) for the complete Arabic deployment guide using your university email (`$100` free credit, no credit card) and one-command setup via `bash deploy/azure_setup.sh`.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
-WhatsappSumm/
-├── bot.py                              # Telegram bot entry point
-├── config/
-│   ├── __init__.py
-│   └── settings.py                     # Centralised configuration
-├── orchestration/
-│   ├── __init__.py
-│   └── digest_pipeline.py             # Layer 2 pipeline
-├── execution/
-│   ├── __init__.py
-│   ├── whatsapp_fetch_messages.py     # Fetch from WhatsApp Cloud API
-│   ├── filter_university_messages.py  # Keyword + thread filtering
-│   ├── summarize_groups.py            # Gemini-powered summarization
-│   ├── telegram_send_digest.py        # Send formatted digests
-│   └── state_update_last_processed.py # Persistent state management
-├── .env.example                        # Environment variable template
-├── requirements.txt                    # Python dependencies
-└── README.md                           # This file
-```
-
-## Key Features
-
-- **Multi-language** — Summaries generated in Arabic, Turkish, or English matching the group's dominant language
-- **Deduplication** — Forwarded duplicates filtered by normalised content hash
-- **Thread-aware** — Replies to relevant messages are auto-included
-- **Chunked sending** — Long digests split to respect Telegram's 4096-char limit
-- **Retry logic** — Exponential backoff on Telegram rate limits
-- **Atomic state** — Last-processed timestamps written atomically to avoid corruption
-- **Debug artifacts** — Each digest run saved to `.tmp/digests/` for reproducibility

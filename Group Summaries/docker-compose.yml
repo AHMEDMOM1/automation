@@ -1,0 +1,29 @@
+services:
+  furat-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: furat-whatsapp-bot
+    restart: unless-stopped
+    shm_size: "1gb"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "7860"
+      HOST: "0.0.0.0"
+      FREELLMAPI_BASE_URL: "http://127.0.0.1:7860/v1"
+      FREELLMAPI_API_KEY: ""
+      AUTO_SYNC_FREELLMAPI_KEY: "true"
+      SELENIUM_HEADLESS: "true"
+      CHROME_BINARY: "/usr/bin/chromium"
+      CHROMEDRIVER_PATH: "/usr/bin/chromedriver"
+      SELENIUM_PROFILE_DIR: "/app/bot/selenium-profile"
+      DIGEST_STATE_STORE: "/app/bot/.tmp/state.json"
+      REQUIRE_ALLOWED_CHAT_IDS: "true"
+    ports:
+      - "127.0.0.1:7860:7860"
+    volumes:
+      - ./data/freellmapi:/app/server/data
+      - ./data/selenium-profile:/app/bot/selenium-profile
+      - ./data/tmp:/app/bot/.tmp

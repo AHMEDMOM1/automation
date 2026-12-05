@@ -9,12 +9,17 @@ retries with exponential backoff on transient failures.
 import logging
 import re
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from typing import Any
 
 import httpx
 
-from config.settings import TELEGRAM_BOT_TOKEN
+from config.settings import (
+    LOCAL_TZ,
+    MESSAGE_TYPE_DEFS,
+    TELEGRAM_BOT_TOKEN,
+    format_message_types_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,18 +31,40 @@ BACKOFF_BASE = 2  # seconds
 # ── Phone-number safety net ───────────────────────────────────────────
 
 
+_PHONE_CANDIDATE_RE = re.compile(r"\+?\d[\d\s\-\(\)]{7,}\d")
+_CALENDAR_DATE_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$")
+
+
+def _is_phone_number_match(raw: str) -> bool:
+    """Return True if candidate looks like a real phone number rather than a calendar date."""
+    s = raw.strip()
+    if _CALENDAR_DATE_RE.match(s):
+        return False
+    digits = re.sub(r"\D", "", s)
+    return (s.startswith("+") and len(digits) >= 8) or len(digits) >= 10
+
+
 def _scrub_phone_numbers(text: str) -> str:
     """
-    Remove phone numbers from text before sending to Telegram.
+    Remove phone numbers from text before sending to Telegram while preserving dates.
     This is a last-resort safety net — upstream code should already
     filter phone-heavy content, but this ensures zero leakage.
     """
     if not text:
         return text
-    # Pattern: +CC followed by digits/spaces/dashes (international phone format)
-    scrubbed = re.sub(r"\+?\d[\d\s\-\(\)]{7,}\d", "[redacted]", text)
-    # If scrubbing removed >40% of the content, the text was mostly phone numbers
-    if len(scrubbed.replace("[redacted]", "").strip()) < len(text) * 0.4:
+
+    replacements = 0
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal replacements
+        cand = match.group(0)
+        if _is_phone_number_match(cand):
+            replacements += 1
+            return "[redacted]"
+        return cand
+
+    scrubbed = _PHONE_CANDIDATE_RE.sub(_replace, text)
+    if replacements > 0 and len(scrubbed.replace("[redacted]", "").strip()) < len(text) * 0.4:
         return "[phone numbers redacted]"
     return scrubbed
 
@@ -48,6 +75,7 @@ def _scrub_phone_numbers(text: str) -> str:
 def send_digest(
     telegram_chat_id: str,
     digests: list[dict[str, Any]],
+    meta: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Send digest messages to a Telegram chat.
@@ -58,6 +86,8 @@ def send_digest(
         Target Telegram chat.
     digests : list[dict]
         Per-group digest objects from summarize_groups.summarize().
+    meta : dict | None
+        Optional digest metadata (e.g., message_limit, max_tasks, time_window).
 
     Returns
     -------
@@ -67,7 +97,7 @@ def send_digest(
     results: list[dict[str, Any]] = []
 
     # Header message
-    header = _format_header(digests)
+    header = _format_header(digests, meta=meta)
     _send_message(telegram_chat_id, header)
 
     for digest in digests:
@@ -95,59 +125,173 @@ def send_digest(
 # ── Formatting ────────────────────────────────────────────────────────
 
 
-def _format_header(digests: list[dict[str, Any]]) -> str:
-    """Create the header message with clean timestamp."""
+_TIME_WINDOW_LABELS = {
+    "6h": "آخر 6 ساعات",
+    "12h": "آخر 12 ساعة",
+    "24h": "آخر 24 ساعة",
+    "48h": "آخر 48 ساعة",
+    "168h": "آخر 7 أيام",
+    "since_last": "منذ آخر ملخص",
+    "all": "الكل (بدون قيد)",
+    "custom": "فترة مخصصة",
+}
+
+
+def _format_window_label(tw: str) -> str:
+    if tw in _TIME_WINDOW_LABELS:
+        return _TIME_WINDOW_LABELS[tw]
+    if tw.endswith("h") and tw[:-1].isdigit():
+        return f"آخر {tw[:-1]} ساعة"
+    return tw
+
+
+def _single_line(text: str) -> str:
+    """Collapse embedded newlines so RTL-prefixed Telegram lines never break."""
+    return re.sub(r"\s*\n+\s*", " — ", text.strip()) if text else ""
+
+
+def _clean_md_text(text: str) -> str:
+    """Strip stray asterisks and balance underscores outside URLs for Telegram Markdown v1."""
+    cleaned = _single_line(_scrub_phone_numbers(text)).replace("*", "")
+    if not cleaned:
+        return ""
+    no_urls = re.sub(r"https?://\S+", "", cleaned)
+    if no_urls.count("_") % 2 != 0:
+        parts = re.split(r"(https?://\S+)", cleaned)
+        cleaned = "".join(
+            p if p.lower().startswith(("http://", "https://")) else p.replace("_", " ")
+            for p in parts
+        )
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _format_bullet_lines(raw_bullet: str) -> list[str]:
+    """Render titled Arabic bullets as a bold headline + indented body for clean scannability."""
+    cleaned = _clean_md_text(str(raw_bullet))
+    if not cleaned:
+        return []
+    if ":" in cleaned and not cleaned.startswith("["):
+        topic, rest = cleaned.split(":", 1)
+        topic = topic.strip()
+        rest = rest.strip()
+        has_arabic = any("\u0600" <= ch <= "\u06FF" for ch in topic)
+        if (
+            2 <= len(topic) <= 48
+            and has_arabic
+            and not topic.lower().startswith(("http", "https"))
+            and len(rest) >= 8
+        ):
+            return [
+                f"\u200F🔹 *{topic}:*",
+                f"\u200F   {rest}",
+            ]
+    return [f"\u200F🔹 {cleaned}"]
+
+
+def _format_header(
+    digests: list[dict[str, Any]],
+    meta: dict[str, Any] | None = None,
+) -> str:
+    """Create the Arabic RTL header message with clean local timestamp."""
     groups_count = len(digests)
     total_msgs = sum(d["stats"]["relevant_msgs"] for d in digests)
 
-    # Clean timestamp: date | HH:MM (local time, UTC+3)
-    now = datetime.now(timezone(timedelta(hours=3)))
+    now = datetime.now(LOCAL_TZ)
     ts = now.strftime("%Y-%m-%d | %H:%M")
 
-    return (
-        "📋 *Al-Furat University Digest*\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📅 {ts}\n"
-        f"👥 Groups: {groups_count}\n"
-        f"💬 Messages: {total_msgs}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━"
-    )
+    lines = [
+        "\u200F📋 *ملخص مجموعات جامعة الفرات*",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"\u200F📅 {ts}",
+        f"\u200F👥 المجموعات: {groups_count}  •  💬 الرسائل المطابقة: {total_msgs}",
+    ]
+    if meta:
+        parts: list[str] = []
+        tw = str(meta.get("time_window") or "").strip()
+        if tw:
+            parts.append(f"الفترة: {_format_window_label(tw)}")
+        msg_limit = meta.get("message_limit")
+        if msg_limit:
+            parts.append(f"الحد: أهم {msg_limit} رسالة/مجموعة")
+        max_tasks = meta.get("max_tasks")
+        if max_tasks is not None:
+            tasks_label = f"حتى {max_tasks}" if int(max_tasks) > 0 else "تلقائي"
+            parts.append(f"حد المهام: {tasks_label}")
+        if meta.get("message_types"):
+            parts.append(f"النوع: {format_message_types_label(meta['message_types'], short=True)}")
+        if parts:
+            lines.append(f"\u200F⚙️ {'  •  '.join(parts)}")
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    return "\n".join(lines)
 
 
 def _format_digest(digest: dict[str, Any]) -> str:
-    """Format a single group digest — English headings, Arabic body."""
+    """Format a single group digest in breathable Arabic RTL card layout."""
     lines: list[str] = []
+    stats = digest.get("stats", {})
+    rel = stats.get("relevant_msgs", 0)
+    senders = stats.get("senders", 0)
 
-    lines.append(f"📌 *{_scrub_phone_numbers(digest['group_name'])}*")
-    lines.append(
-        f"📊 Messages: {digest['stats']['relevant_msgs']}  •  "
-        f"Senders: {digest['stats']['senders']}"
-    )
+    lines.append(f"\u200F📌 *{_clean_md_text(digest['group_name'])}*")
+    if "total_in_window" in stats:
+        total_in_win = stats["total_in_window"]
+        msg_limit = stats.get("message_limit")
+        limit_suffix = f" / {msg_limit}" if msg_limit else ""
+        lines.append(
+            f"\u200F📊 رسائل الفترة: {total_in_win}  •  "
+            f"الأهم المختارة: {rel}{limit_suffix}  •  المرسلون: {senders}"
+        )
+    else:
+        lines.append(
+            f"\u200F📊 الرسائل: {rel}  •  المرسلون: {senders}"
+        )
+    cat_counts = stats.get("category_counts")
+    if isinstance(cat_counts, dict) and cat_counts:
+        top_cats = [
+            f"{MESSAGE_TYPE_DEFS[k]['short_label']} ({v})"
+            for k, v in list(cat_counts.items())[:4]
+            if k in MESSAGE_TYPE_DEFS and int(v) > 0
+        ]
+        if top_cats:
+            lines.append(f"\u200F🏷 أبرز الفئات: {'  •  '.join(top_cats)}")
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     lines.append("")
 
     # Summary
     if digest.get("summary_bullets"):
-        lines.append("📝 *Summary:*")
+        lines.append("\u200F📝 *الملخص:*")
+        lines.append("")
         for bullet in digest["summary_bullets"]:
-            lines.append(f"  🔹 {_scrub_phone_numbers(bullet)}")
-        lines.append("")
+            bullet_lines = _format_bullet_lines(str(bullet))
+            if bullet_lines:
+                lines.extend(bullet_lines)
+                lines.append("")
 
-    # Announcements
+    # Announcements (date placed on its own dedicated RTL line to avoid BiDi scrambling)
     if digest.get("announcements"):
-        lines.append("📢 *Announcements:*")
-        for ann in digest["announcements"]:
-            date_part = f" 🗓 {ann['date']}" if ann.get("date") else ""
-            lines.append(
-                f"  🔔 {_scrub_phone_numbers(ann['title'])}{date_part}\n"
-                f"      ↳ {_scrub_phone_numbers(ann.get('details', ''))}"
-            )
+        lines.append("\u200F📢 *الإعلانات والمواعيد:*")
         lines.append("")
+        for ann in digest["announcements"]:
+            date_val = _clean_md_text(str(ann.get("date") or ""))
+            title = _clean_md_text(str(ann.get("title", "")))
+            details = _clean_md_text(str(ann.get("details", "")))
+            if not title and not details:
+                continue
+            lines.append(f"\u200F🔔 *{title or 'تنويه مهم'}*")
+            if date_val:
+                lines.append(f"\u200F   🗓 الموعد: {date_val}")
+            if details:
+                lines.append(f"\u200F   ↳ {details}")
+            lines.append("")
 
     # Action items
     if digest.get("action_items"):
-        lines.append("⚡ *Action Items:*")
+        lines.append("\u200F⚡ *المطلوب منك:*")
+        lines.append("")
         for item in digest["action_items"]:
-            lines.append(f"  ✅ {_scrub_phone_numbers(item)}")
+            cleaned_item = _clean_md_text(str(item))
+            if cleaned_item:
+                lines.append(f"\u200F✅ {cleaned_item}")
         lines.append("")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
@@ -176,17 +320,23 @@ def _chunk_text(text: str, max_len: int) -> list[str]:
     return chunks
 
 
-def _send_message(chat_id: str, text: str) -> int | None:
+def _send_message(
+    chat_id: str,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> int | None:
     """
     Send a single Telegram message with retries and exponential backoff.
 
     Returns the message_id on success, None on failure.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "Markdown",
     }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -197,6 +347,15 @@ def _send_message(chat_id: str, text: str) -> int | None:
                 retry_after = resp.json().get("parameters", {}).get("retry_after", BACKOFF_BASE)
                 logger.warning("Rate limited, retrying in %ds", retry_after)
                 time.sleep(retry_after)
+                continue
+
+            # Fallback to plain text if Telegram rejects Markdown formatting
+            if resp.status_code == 400 and "parse_mode" in payload:
+                logger.warning(
+                    "Telegram rejected Markdown formatting (%s) — falling back to plain text",
+                    resp.text,
+                )
+                payload.pop("parse_mode", None)
                 continue
 
             resp.raise_for_status()
@@ -211,4 +370,41 @@ def _send_message(chat_id: str, text: str) -> int | None:
             time.sleep(wait)
 
     logger.error("All retries exhausted for chat %s", chat_id)
+    return None
+
+
+def send_photo(chat_id: str, image_bytes: bytes, caption: str = "") -> int | None:
+    """
+    Send a PNG image (e.g. WhatsApp QR screenshot) to a Telegram chat.
+
+    Returns the message_id on success, None on failure.
+    """
+    data = {"chat_id": chat_id, "caption": caption}
+    files = {"photo": ("whatsapp_qr.png", image_bytes, "image/png")}
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            with httpx.Client(timeout=30) as client:
+                resp = client.post(
+                    f"{TELEGRAM_API}/sendPhoto", data=data, files=files
+                )
+
+            if resp.status_code == 429:
+                retry_after = resp.json().get("parameters", {}).get("retry_after", BACKOFF_BASE)
+                logger.warning("Rate limited on sendPhoto, retrying in %ds", retry_after)
+                time.sleep(retry_after)
+                continue
+
+            resp.raise_for_status()
+            return resp.json().get("result", {}).get("message_id")
+
+        except Exception as exc:
+            wait = BACKOFF_BASE ** attempt
+            logger.error(
+                "sendPhoto failed (attempt %d/%d): %s — retrying in %ds",
+                attempt, MAX_RETRIES, exc, wait,
+            )
+            time.sleep(wait)
+
+    logger.error("All sendPhoto retries exhausted for chat %s", chat_id)
     return None

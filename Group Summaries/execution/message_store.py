@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _MESSAGES_DIR = _PROJECT_ROOT / ".tmp" / "messages"
+_DIGESTS_DIR = _PROJECT_ROOT / ".tmp" / "digests"
 
 
 def _slugify(name: str) -> str:
@@ -162,3 +163,33 @@ def load_group_messages(
             logger.warning("Could not read %s: %s", filepath, exc)
 
     return all_msgs
+
+
+def cleanup_old_files(
+    retention_days: int = 30,
+    messages_dir: Path | None = None,
+    digests_dir: Path | None = None,
+) -> int:
+    """
+    Delete persisted JSON files in .tmp/messages/ and .tmp/digests/ older than
+    retention_days. Returns the count of removed files.
+    """
+    if retention_days <= 0:
+        return 0
+
+    cutoff_ts = (datetime.now() - timedelta(days=retention_days)).timestamp()
+    removed = 0
+    for directory in (messages_dir or _MESSAGES_DIR, digests_dir or _DIGESTS_DIR):
+        if not directory.exists():
+            continue
+        for filepath in directory.glob("*.json"):
+            try:
+                if filepath.stat().st_mtime < cutoff_ts:
+                    filepath.unlink()
+                    removed += 1
+            except OSError as exc:
+                logger.warning("Could not remove expired file %s: %s", filepath, exc)
+
+    if removed:
+        logger.info("Cleaned up %d expired .tmp JSON file(s) (>%dd)", removed, retention_days)
+    return removed

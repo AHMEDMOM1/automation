@@ -29,6 +29,17 @@ Thumbs.db
 *.temp
 .cache/
 
+# Python virtual environments & cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Runtime / WhatsApp session data
+.tmp/
+selenium-profile/
+data/
+
 # Sensitive files (auto-detected)
 .env.example
 
