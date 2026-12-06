@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,20 +24,28 @@ _MESSAGES_DIR = _PROJECT_ROOT / ".tmp" / "messages"
 _DIGESTS_DIR = _PROJECT_ROOT / ".tmp" / "digests"
 
 
-def _slugify(name: str) -> str:
-    """Convert a group name to a safe filename slug."""
+def _slugify(name: str, group_id: str = "") -> str:
+    """Convert a group name and ID to a safe unique filename slug."""
     # Normalise unicode, strip non-alphanumeric (keep spaces), then replace
     name = unicodedata.normalize("NFKC", name)
     name = re.sub(r"[^\w\s-]", "", name)
     name = re.sub(r"[\s]+", "_", name.strip())
-    return name[:80] or "unknown"
+    slug = name[:80] or "unknown"
+    
+    if group_id:
+        # Append a short hash of the group_id to prevent collisions between groups with same name
+        suffix = hashlib.md5(group_id.encode()).hexdigest()[:8]
+        return f"{slug}_{suffix}"
+    return slug
 
 
-def _content_hash(text: str) -> str:
-    """SHA-256 hash of normalised text (first 16 hex chars) for dedup."""
-    cleaned = re.sub(r"\s+", " ", text.strip())
+def _content_hash(text: str, timestamp: str = "") -> str:
+    """SHA-256 hash of normalised text + timestamp (first 16 hex chars) for dedup."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
     cleaned = unicodedata.normalize("NFKC", cleaned)
-    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+    # Include timestamp to differentiate identical messages or empty media messages
+    combined = f"{cleaned}|{timestamp}"
+    return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
 
 
 def save_group_messages(
@@ -48,17 +56,16 @@ def save_group_messages(
     """
     Persist messages for a group to a JSON file.
 
-    File: .tmp/messages/{slug}_{YYYY-MM-DD}.json
+    File: .tmp/messages/{slug}_{id_hash}_{YYYY-MM-DD}.json
 
     Each call **merges** new messages with any existing ones for that
     group+date, deduplicating by content hash.
-
-    Returns the path to the saved file.
     """
     _MESSAGES_DIR.mkdir(parents=True, exist_ok=True)
 
-    slug = _slugify(group_name)
-    today = datetime.now().strftime("%Y-%m-%d")
+    slug = _slugify(group_name, group_id)
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.strftime("%Y-%m-%d")
     filepath = _MESSAGES_DIR / f"{slug}_{today}.json"
 
     # Load existing messages (if any)
@@ -73,13 +80,13 @@ def save_group_messages(
     # Build set of existing content hashes for dedup
     seen_hashes: set[str] = set()
     for msg in existing:
-        h = _content_hash(msg.get("text", ""))
+        h = _content_hash(msg.get("text", ""), msg.get("timestamp", ""))
         seen_hashes.add(h)
 
     # Merge new messages
     added = 0
     for msg in messages:
-        h = _content_hash(msg.get("text", ""))
+        h = _content_hash(msg.get("text", ""), msg.get("timestamp", ""))
         if h not in seen_hashes:
             seen_hashes.add(h)
             existing.append(msg)
@@ -89,7 +96,7 @@ def save_group_messages(
     payload = {
         "group_id": group_id,
         "group_name": group_name,
-        "saved_at": datetime.now().isoformat(),
+        "saved_at": now_utc.isoformat(),
         "message_count": len(existing),
         "messages": existing,
     }
@@ -100,9 +107,8 @@ def save_group_messages(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-        if filepath.exists():
-            filepath.unlink()
-        os.rename(tmp_path, str(filepath))
+        # os.replace is atomic and works on Windows even if destination exists
+        os.replace(tmp_path, str(filepath))
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -118,6 +124,7 @@ def save_group_messages(
 def load_group_messages(
     group_name: str,
     since: datetime | None = None,
+    group_id: str = "",
 ) -> list[dict[str, Any]]:
     """
     Load persisted messages for a group.
@@ -128,24 +135,30 @@ def load_group_messages(
         Group name (used to find matching files by slug prefix).
     since : datetime | None
         If provided, only return messages with timestamp >= since.
+    group_id : str
+        Optional group ID to ensure unique slug matching.
 
     Returns
     -------
     list[dict]
         Normalised message dicts.
     """
-    slug = _slugify(group_name)
+    slug = _slugify(group_name, group_id)
     if not _MESSAGES_DIR.exists():
         return []
 
     all_msgs: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
+    # Ensure 'since' is offset-aware for comparison if provided
+    if since and since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+
     for filepath in sorted(_MESSAGES_DIR.glob(f"{slug}_*.json")):
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
             for msg in data.get("messages", []):
-                h = _content_hash(msg.get("text", ""))
+                h = _content_hash(msg.get("text", ""), msg.get("timestamp", ""))
                 if h in seen_hashes:
                     continue
                 seen_hashes.add(h)
@@ -153,9 +166,11 @@ def load_group_messages(
                 if since and msg.get("timestamp"):
                     try:
                         ts = datetime.fromisoformat(msg["timestamp"])
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=timezone.utc)
                         if ts < since:
                             continue
-                    except ValueError:
+                    except (ValueError, TypeError):
                         pass
 
                 all_msgs.append(msg)
@@ -177,7 +192,7 @@ def cleanup_old_files(
     if retention_days <= 0:
         return 0
 
-    cutoff_ts = (datetime.now() - timedelta(days=retention_days)).timestamp()
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp()
     removed = 0
     for directory in (messages_dir or _MESSAGES_DIR, digests_dir or _DIGESTS_DIR):
         if not directory.exists():
@@ -192,4 +207,4 @@ def cleanup_old_files(
 
     if removed:
         logger.info("Cleaned up %d expired .tmp JSON file(s) (>%dd)", removed, retention_days)
-    return removed
+    return removed"
