@@ -74,24 +74,36 @@ def _resolve_store(store_path: Path | None) -> Path:
 
 
 def _read_all_unlocked(path: Path) -> dict[str, Any]:
+    """Reads the entire store. Raises OSError or JSONDecodeError if file exists but is invalid."""
     if not path.exists():
         return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("Could not read user prefs store (%s): %s", path, exc)
+    content = path.read_text(encoding="utf-8").strip()
+    if not content:
         return {}
+    data = json.loads(content)
+    if not isinstance(data, dict):
+        raise ValueError(f"Malformed prefs file at {path}: expected dict")
+    return data
 
 
 def _write_all_unlocked(path: Path, data: dict[str, Any]) -> None:
+    """Writes data to a temporary file, syncs to disk, and replaces the target file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.error("Failed to write user prefs to %s: %s", path, exc)
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -123,8 +135,12 @@ def get_user_prefs(chat_id: str, store_path: Path | None = None) -> dict[str, An
     """Load and normalize preferences for `chat_id`."""
     path = _resolve_store(store_path)
     with _PREFS_LOCK:
-        all_prefs = _read_all_unlocked(path)
-        return _normalize_prefs(all_prefs.get(str(chat_id)))
+        try:
+            all_prefs = _read_all_unlocked(path)
+            return _normalize_prefs(all_prefs.get(str(chat_id)))
+        except Exception as exc:
+            logger.error("Could not read user prefs for %s: %s", chat_id, exc)
+            return default_prefs()
 
 
 def update_user_prefs(
@@ -134,13 +150,18 @@ def update_user_prefs(
     path = _resolve_store(store_path)
     cid = str(chat_id)
     with _PREFS_LOCK:
-        all_prefs = _read_all_unlocked(path)
-        current = _normalize_prefs(all_prefs.get(cid))
-        merged = {**current, **updates}
-        normalized = _normalize_prefs(merged)
-        all_prefs[cid] = normalized
-        _write_all_unlocked(path, all_prefs)
-        return normalized
+        try:
+            all_prefs = _read_all_unlocked(path)
+            current = _normalize_prefs(all_prefs.get(cid))
+            merged = {**current, **updates}
+            normalized = _normalize_prefs(merged)
+            all_prefs[cid] = normalized
+            _write_all_unlocked(path, all_prefs)
+            return normalized
+        except Exception as exc:
+            logger.error("Failed to update user prefs for %s: %s", chat_id, exc)
+            # Return a safe normalized version of updates merged with defaults
+            return _normalize_prefs(updates)
 
 
 def reset_user_prefs(chat_id: str, store_path: Path | None = None) -> dict[str, Any]:
@@ -148,8 +169,13 @@ def reset_user_prefs(chat_id: str, store_path: Path | None = None) -> dict[str, 
     path = _resolve_store(store_path)
     cid = str(chat_id)
     with _PREFS_LOCK:
-        all_prefs = _read_all_unlocked(path)
-        fresh = default_prefs()
-        all_prefs[cid] = fresh
-        _write_all_unlocked(path, all_prefs)
-        return fresh
+        try:
+            all_prefs = _read_all_unlocked(path)
+            fresh = default_prefs()
+            all_prefs[cid] = fresh
+            _write_all_unlocked(path, all_prefs)
+            return fresh
+        except Exception as exc:
+            logger.error("Failed to reset user prefs for %s: %s", chat_id, exc)
+            return default_prefs()
+"
