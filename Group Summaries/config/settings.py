@@ -1,4 +1,3 @@
-"""
 config/settings.py — Centralised configuration loader.
 
 Reads environment variables from `.env` (via python-dotenv) and exposes
@@ -12,17 +11,40 @@ from pathlib import Path
 from typing import Any
 from dotenv import load_dotenv
 
+# ── Helpers ───────────────────────────────────────────────────────────
+
+def _parse_env_list(key: str, default: str = "[]") -> list[str]:
+    """Safely parse a list from env, supporting JSON or comma-separated strings."""
+    val = os.getenv(key, default).strip()
+    if not val:
+        return []
+    if val.startswith("["):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in val.split(",") if x.strip()]
+
+def _parse_env_dict(key: str, default: str = "{}") -> dict[str, Any]:
+    """Safely parse a dict from env JSON."""
+    val = os.getenv(key, default).strip()
+    try:
+        parsed = json.loads(val)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {}
+
 # ── Load .env from project root ───────────────────────────────────────
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_PROJECT_ROOT / ".env")
 
 # ── Telegram ──────────────────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_ALLOWED_CHAT_IDS: list[str] = [
-    cid.strip()
-    for cid in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",")
-    if cid.strip()
-]
+TELEGRAM_ALLOWED_CHAT_IDS: list[str] = _parse_env_list("TELEGRAM_ALLOWED_CHAT_IDS", "")
 REQUIRE_ALLOWED_CHAT_IDS: bool = (
     os.getenv("REQUIRE_ALLOWED_CHAT_IDS", "false").lower() == "true"
 )
@@ -55,22 +77,14 @@ SELENIUM_CHAT_WAIT: int = int(os.getenv("SELENIUM_CHAT_WAIT", "4"))
 # How many messages to read from the bottom of each chat
 LAST_N_MESSAGES: int = int(os.getenv("LAST_N_MESSAGES", "50"))
 
-# ── WhatsApp Group Names (JSON array) ─────────────────────────────────
-# Exact names as they appear in WhatsApp
-WHATSAPP_GROUP_NAMES: list[str] = json.loads(
-    os.getenv("WHATSAPP_GROUP_NAMES", "[]")
-)
+# ── WhatsApp Group Names (JSON array or comma-separated) ──────────────
+WHATSAPP_GROUP_NAMES: list[str] = _parse_env_list("WHATSAPP_GROUP_NAMES", "[]")
 
 # ── WhatsApp Group Mapping (optional, for state tracking) ─────────────
-# JSON string → dict  { group_id: friendly_name }
-WHATSAPP_GROUP_MAP: dict[str, str] = json.loads(
-    os.getenv("WHATSAPP_GROUP_MAP", "{}")
-)
+WHATSAPP_GROUP_MAP: dict[str, str] = _parse_env_dict("WHATSAPP_GROUP_MAP", "{}")
 
 # ── Filter Keywords (flat list for quick Selenium scraping filter) ────
-FILTER_KEYWORDS: list[str] = json.loads(
-    os.getenv("FILTER_KEYWORDS", "[]")
-)
+FILTER_KEYWORDS: list[str] = _parse_env_list("FILTER_KEYWORDS", "[]")
 
 # ── FreeLLMAPI (LLM) ─────────────────────────────────────────────────
 FREELLMAPI_BASE_URL: str = os.getenv(
@@ -98,6 +112,13 @@ USER_PREFS_STORE: Path = (
     if Path(_user_prefs_env).is_absolute()
     else _PROJECT_ROOT / _user_prefs_env
 )
+
+# Ensure directories exist
+WA_DATA_DIR.mkdir(parents=True, exist_ok=True)
+DIGEST_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+DIGEST_STATE_STORE.parent.mkdir(parents=True, exist_ok=True)
+USER_PREFS_STORE.parent.mkdir(parents=True, exist_ok=True)
+
 SEND_EMPTY_GROUPS: bool = os.getenv("SEND_EMPTY_GROUPS", "false").lower() == "true"
 MAX_MESSAGES_PER_GROUP: int = int(os.getenv("MAX_MESSAGES_PER_GROUP", "500"))
 DEFAULT_TIME_WINDOW: str = os.getenv("DEFAULT_TIME_WINDOW", "24h")
@@ -151,7 +172,7 @@ UNIVERSITY_KEYWORDS: dict[str, list[str]] = {
         "konu", "işlenecek", "işlicem", "iptal", "duyuru", "slayt",
         "quiz", "telafi", "erteleme", "ertelendi", "ertelenmiştir",
         "olmayacak", "olmayacaktır", "yapılmayacak", "ders yok",
-        "dilekçe", "obs", "tömer",
+        "dileكçe", "obs", "tömer",
         "burs", "link", "rapor", "hafta", "soru", "soruları",
         "kredi", "danışman", "alttan", "bitirme", "inkılap",
         "vtys", "ntp", "bsg", "kod", "kodu", "@all",
