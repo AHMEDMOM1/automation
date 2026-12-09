@@ -876,10 +876,10 @@ async def callback_handler(
             async with _digest_lock:
                 result = await asyncio.wait_for(
                     asyncio.to_thread(run_digest, command_payload),
-                    timeout=300.0,
+                    timeout=360.0,
                 )
         except asyncio.TimeoutError:
-            logger.error("Digest %s timed out after 300s", command_payload["request_id"])
+            logger.error("Digest %s timed out after 360s", command_payload["request_id"])
             await query.message.reply_text(
                 "\u200F⏱️ انتهت مهلة قراءة الرسائل أو التلخيص قبل وصول الرد.\n"
                 "\u200Fيرجى المحاولة مجدداً من الزر أدناه:",

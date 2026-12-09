@@ -775,7 +775,7 @@ class AuditRegressionTests(unittest.TestCase):
         sg._reset_model_cooldowns()
         self.assertEqual(
             sg._resolve_model_chain("auto")[:3],
-            ["qwen2.5-vl-72b", "mistral-small-3.2-24b", "free-router"],
+            ["nemotron-3-ultra-550b", "qwen2.5-vl-72b", "mistral-small-3.2-24b"],
         )
         self.assertEqual(sg._resolve_model_chain("auto")[-1], "auto")
         self.assertEqual(sg._resolve_model_chain("custom-model")[0], "custom-model")
@@ -793,6 +793,7 @@ class AuditRegressionTests(unittest.TestCase):
         }
 
         sent_models: list[str] = []
+        sent_payloads: list[dict[str, Any]] = []
         resp_429 = mock.Mock(status_code=429, is_success=False, text="rate_limited")
         resp_reason = mock.Mock(
             status_code=200,
@@ -825,6 +826,7 @@ class AuditRegressionTests(unittest.TestCase):
         resps = iter([resp_429, resp_reason, resp_ok])
 
         def _fake_post(_url, headers=None, json=None):
+            sent_payloads.append(dict(json or {}))
             sent_models.append((json or {}).get("model", ""))
             return next(resps)
 
@@ -838,7 +840,12 @@ class AuditRegressionTests(unittest.TestCase):
             out = sg.summarize([group], message_types=["cancellations"], semantic_filter=True)
 
         self.assertEqual(fake_client.post.call_count, 3)
-        self.assertEqual(sent_models, ["qwen2.5-vl-72b", "mistral-small-3.2-24b", "free-router"])
+        self.assertEqual(
+            sent_models,
+            ["nemotron-3-ultra-550b", "qwen2.5-vl-72b", "mistral-small-3.2-24b"],
+        )
+        self.assertEqual(sent_payloads[0].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", sent_payloads[1])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["summary_bullets"], ["إلغاء درس الميكرو."])
         self.assertEqual(out[0]["action_items"], ["تأكيد الموعد الجديد."])

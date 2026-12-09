@@ -32,6 +32,7 @@ RETRY_BACKOFF_BASE = 2
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 RETRYABLE_MODEL_STATUS_CODES = {400, 404, 413, 429, 500, 502, 503, 504}
 DEFAULT_MODEL_FALLBACK_CHAIN: tuple[str, ...] = (
+    "nemotron-3-ultra-550b",
     "qwen2.5-vl-72b",
     "mistral-small-3.2-24b",
     "free-router",
@@ -44,8 +45,8 @@ DEFAULT_MODEL_FALLBACK_CHAIN: tuple[str, ...] = (
     "gpt-oss-120b",
     "auto",
 )
-REQUEST_TIMEOUT_SECONDS = 75
-GROUP_WALL_CLOCK_BUDGET_SECONDS = 175.0
+REQUEST_TIMEOUT_SECONDS = 105
+GROUP_WALL_CLOCK_BUDGET_SECONDS = 210.0
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 _RESET_HINT_RE = re.compile(r"soonest\s+reset\s*~?\s*(\d+)\s*([hms])", re.IGNORECASE)
 
@@ -595,12 +596,28 @@ def _summarize_single_group(
                 "FreeLLMAPI request timed out or dropped (WallBudgetExceeded).",
             )
 
-        req_payload = {
+        is_nemotron = "nemotron" in target_model.lower()
+        effective_prompt = (
+            _build_prompt(
+                group,
+                max_items=max_items,
+                message_types=message_types,
+                semantic_filter=semantic_filter,
+                compact=True,
+            )
+            if (is_nemotron and not use_compact and len(group["messages"]) > 25)
+            else prompt
+        )
+        req_payload: dict[str, Any] = {
             "model": target_model,
-            "messages": [system_msg, {"role": "user", "content": prompt}],
+            "messages": [system_msg, {"role": "user", "content": effective_prompt}],
             "temperature": 0.1,
-            "max_tokens": 8000,
+            "max_tokens": 4096 if is_nemotron else 8000,
         }
+        if is_nemotron:
+            req_payload["reasoning_effort"] = "none"
+            req_payload["reasoning"] = {"effort": "none"}
+            req_payload["chat_template_kwargs"] = {"enable_thinking": False}
         try:
             with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
                 resp = client.post(FREELLMAPI_URL, headers=headers, json=req_payload)
