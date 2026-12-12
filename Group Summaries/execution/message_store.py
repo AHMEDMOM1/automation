@@ -1,10 +1,8 @@
-"""
 execution/message_store.py
 
 JSON-file backed message persistence layer.
 Saves fetched messages to .tmp/messages/ after each successful group scrape.
 Provides deduplication by content hash and retrieval by group + date range.
-"""
 
 import hashlib
 import json
@@ -13,7 +11,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,19 +23,30 @@ _DIGESTS_DIR = _PROJECT_ROOT / ".tmp" / "digests"
 
 
 def _slugify(name: str) -> str:
-    """Convert a group name to a safe filename slug."""
+    """Convert a group name to a safe filename slug, preserving Arabic chars."""
     # Normalise unicode, strip non-alphanumeric (keep spaces), then replace
     name = unicodedata.normalize("NFKC", name)
-    name = re.sub(r"[^\w\s-]", "", name)
+    # \w in Python 3 includes Arabic letters
+    name = re.sub(r"[^\w\s-]", "", name, flags=re.UNICODE)
     name = re.sub(r"[\s]+", "_", name.strip())
     return name[:80] or "unknown"
 
 
-def _content_hash(text: str) -> str:
-    """SHA-256 hash of normalised text (first 16 hex chars) for dedup."""
-    cleaned = re.sub(r"\s+", " ", text.strip())
-    cleaned = unicodedata.normalize("NFKC", cleaned)
-    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+def _content_hash(msg: dict[str, Any]) -> str:
+    """
+    SHA-256 hash of message metadata and text for robust deduplication.
+    Uses sender, timestamp, and text to ensure unique messages are kept.
+    """
+    text = str(msg.get("text") or "").strip()
+    sender = str(msg.get("sender") or "unknown")
+    ts = str(msg.get("timestamp") or "")
+    
+    # Normalise text for comparison
+    text = re.sub(r"\s+", " ", text)
+    text = unicodedata.normalize("NFKC", text)
+    
+    combined = f"{sender}:{ts}:{text}"
+    return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
 
 
 def save_group_messages(
@@ -58,7 +67,9 @@ def save_group_messages(
     _MESSAGES_DIR.mkdir(parents=True, exist_ok=True)
 
     slug = _slugify(group_name)
-    today = datetime.now().strftime("%Y-%m-%d")
+    # Use UTC for consistent file naming across server locations
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.strftime("%Y-%m-%d")
     filepath = _MESSAGES_DIR / f"{slug}_{today}.json"
 
     # Load existing messages (if any)
@@ -71,15 +82,12 @@ def save_group_messages(
             existing = []
 
     # Build set of existing content hashes for dedup
-    seen_hashes: set[str] = set()
-    for msg in existing:
-        h = _content_hash(msg.get("text", ""))
-        seen_hashes.add(h)
+    seen_hashes: set[str] = { _content_hash(m) for m in existing }
 
     # Merge new messages
     added = 0
     for msg in messages:
-        h = _content_hash(msg.get("text", ""))
+        h = _content_hash(msg)
         if h not in seen_hashes:
             seen_hashes.add(h)
             existing.append(msg)
@@ -89,7 +97,7 @@ def save_group_messages(
     payload = {
         "group_id": group_id,
         "group_name": group_name,
-        "saved_at": datetime.now().isoformat(),
+        "saved_at": now_utc.isoformat(),
         "message_count": len(existing),
         "messages": existing,
     }
@@ -100,9 +108,8 @@ def save_group_messages(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-        if filepath.exists():
-            filepath.unlink()
-        os.rename(tmp_path, str(filepath))
+        # Atomic replace (works on Windows and Linux)
+        os.replace(tmp_path, filepath)
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -138,14 +145,20 @@ def load_group_messages(
     if not _MESSAGES_DIR.exists():
         return []
 
+    # Ensure 'since' is offset-aware for comparison if provided
+    if since and since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+
     all_msgs: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
-    for filepath in sorted(_MESSAGES_DIR.glob(f"{slug}_*.json")):
+    # Glob finds files for this group across different dates
+    files = sorted(_MESSAGES_DIR.glob(f"{slug}_*.json"))
+    for filepath in files:
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
             for msg in data.get("messages", []):
-                h = _content_hash(msg.get("text", ""))
+                h = _content_hash(msg)
                 if h in seen_hashes:
                     continue
                 seen_hashes.add(h)
@@ -153,15 +166,20 @@ def load_group_messages(
                 if since and msg.get("timestamp"):
                     try:
                         ts = datetime.fromisoformat(msg["timestamp"])
+                        # Ensure both are aware for comparison
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=timezone.utc)
                         if ts < since:
                             continue
-                    except ValueError:
+                    except (ValueError, TypeError):
                         pass
 
                 all_msgs.append(msg)
         except (json.JSONDecodeError, OSError) as exc:
             logger.warning("Could not read %s: %s", filepath, exc)
 
+    # Sort by timestamp to ensure chronological order for the LLM
+    all_msgs.sort(key=lambda x: x.get("timestamp", ""))
     return all_msgs
 
 
@@ -177,7 +195,7 @@ def cleanup_old_files(
     if retention_days <= 0:
         return 0
 
-    cutoff_ts = (datetime.now() - timedelta(days=retention_days)).timestamp()
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp()
     removed = 0
     for directory in (messages_dir or _MESSAGES_DIR, digests_dir or _DIGESTS_DIR):
         if not directory.exists():
