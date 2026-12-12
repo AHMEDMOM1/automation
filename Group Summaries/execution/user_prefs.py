@@ -23,11 +23,14 @@ MIN_MAX_TASKS = 0
 MAX_MAX_TASKS = 30
 
 _PREFS_LOCK = threading.Lock()
+_PREFS_CACHE: dict[str, dict[str, Any]] = {}
 _DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def parse_arabic_int(raw: str) -> int | None:
+def parse_arabic_int(raw: Any) -> int | None:
     """Parse ASCII or Arabic/Persian digits into an integer, or return None."""
+    if isinstance(raw, int):
+        return raw
     if not isinstance(raw, str):
         return None
     normalized = raw.translate(_DIGIT_MAP).strip()
@@ -37,17 +40,15 @@ def parse_arabic_int(raw: str) -> int | None:
 
 
 def clamp_message_limit(value: Any) -> int:
-    try:
-        num = int(value)
-    except (TypeError, ValueError):
+    num = parse_arabic_int(value)
+    if num is None:
         num = settings.LAST_N_MESSAGES
     return max(MIN_MESSAGE_LIMIT, min(num, MAX_MESSAGE_LIMIT))
 
 
 def clamp_max_tasks(value: Any) -> int:
-    try:
-        num = int(value)
-    except (TypeError, ValueError):
+    num = parse_arabic_int(value)
+    if num is None:
         num = 0
     return max(MIN_MAX_TASKS, min(num, MAX_MAX_TASKS))
 
@@ -74,17 +75,25 @@ def _resolve_store(store_path: Path | None) -> Path:
 
 
 def _read_all_unlocked(path: Path) -> dict[str, Any]:
+    global _PREFS_CACHE
+    path_key = str(path.absolute())
+    if path_key in _PREFS_CACHE:
+        return _PREFS_CACHE[path_key]
+
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        result = data if isinstance(data, dict) else {}
+        _PREFS_CACHE[path_key] = result
+        return result
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Could not read user prefs store (%s): %s", path, exc)
         return {}
 
 
 def _write_all_unlocked(path: Path, data: dict[str, Any]) -> None:
+    global _PREFS_CACHE
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.tmp")
     tmp_path.write_text(
@@ -92,6 +101,7 @@ def _write_all_unlocked(path: Path, data: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     os.replace(tmp_path, path)
+    _PREFS_CACHE[str(path.absolute())] = data
 
 
 def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
