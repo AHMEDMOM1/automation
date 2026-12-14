@@ -1,4 +1,3 @@
-"""
 orchestration/digest_pipeline.py — Layer 2
 
 Full pipeline: parse command → fetch → filter → summarize → send → update state.
@@ -51,7 +50,9 @@ def _wake_llm_server_async() -> None:
 
     def _ping() -> None:
         try:
-            httpx.get(f"{base_root}/api/ping", timeout=20)
+            # Use a context manager to ensure connection is closed
+            with httpx.Client(timeout=15.0) as client:
+                client.get(f"{base_root}/api/ping")
         except Exception:
             pass
 
@@ -98,8 +99,8 @@ def _format_ts_rtl(ts_iso: str) -> str:
     if len(raw) >= 16 and "T" in raw:
         date_part = raw[:10]
         time_part = raw[11:16]
-        return f"بتاريخ {date_part} الساعة {time_part}"
-    return raw
+        return f"\u200fبتاريخ {date_part} الساعة {time_part}"
+    return f"\u200f{raw}" if raw else ""
 
 
 def _build_empty_window_keyboard() -> dict[str, Any]:
@@ -138,7 +139,7 @@ def _send_empty_window_notice(
 
     if total_raw == 0:
         lines.append(
-            f"\u200Fℹ️ لم تصل أي رسائل جديدة في المجموعات المختارة خلال الفترة المحددة ({win_lbl})."
+            f"\u200fℹ️ لم تصل أي رسائل جديدة في المجموعات المختارة خلال الفترة المحددة ({win_lbl})."
         )
         if WHATSAPP_SOURCE.lower() == "neonize":
             try:
@@ -149,32 +150,32 @@ def _send_empty_window_notice(
 
                 per_group = get_latest_archived_timestamps_by_group(selected_names)
                 if per_group:
-                    lines.append("\u200F🕒 آخر نشاط مسجّل في المجموعات المختارة:")
+                    lines.append("\u200f🕒 آخر نشاط مسجّل في المجموعات المختارة:")
                     for gname, ts in per_group.items():
-                        lines.append(f"\u200F📌 {gname}: {_format_ts_rtl(ts)}")
+                        lines.append(f"\u200f📌 {gname}: {_format_ts_rtl(ts)}")
                 else:
                     latest_ts = get_latest_archived_timestamp()
                     if latest_ts:
                         lines.append(
-                            f"\u200F🕒 آخر نشاط محفوظ في الأرشيف: {_format_ts_rtl(latest_ts)}"
+                            f"\u200f🕒 آخر نشاط محفوظ في الأرشيف: {_format_ts_rtl(latest_ts)}"
                         )
             except Exception:
                 pass
-        lines.append("\u200F💡 يمكنك توسيع الفترة الزمنية مباشرةً من الأزرار أدناه:")
+        lines.append("\u200f💡 يمكنك توسيع الفترة الزمنية مباشرةً من الأزرار أدناه:")
     else:
         norm_types = normalize_message_types(message_types)
         if norm_types != ["all_important"]:
             type_lbl = format_message_types_label(norm_types, short=True)
             lines.append(
-                f"\u200Fℹ️ لا توجد رسائل مطابقة للنوع المختار ({type_lbl}) "
+                f"\u200fℹ️ لا توجد رسائل مطابقة للنوع المختار ({type_lbl}) "
                 f"ضمن {win_lbl} (إجمالي رسائل الفترة: {total_raw})."
             )
         else:
             lines.append(
-                f"\u200Fℹ️ لا توجد رسائل جامعية مهمة ضمن {win_lbl} "
+                f"\u200fℹ️ لا توجد رسائل جامعية مهمة ضمن {win_lbl} "
                 f"(إجمالي رسائل الفترة: {total_raw})."
             )
-        lines.append("\u200F💡 يمكنك توسيع الفترة أو تعديل الإعدادات من الأزرار أدناه:")
+        lines.append("\u200f💡 يمكنك توسيع الفترة أو تعديل الإعدادات من الأزرار أدناه:")
 
     _send_message(
         chat_id,
@@ -189,24 +190,6 @@ def _send_empty_window_notice(
 def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
     """
     Execute the full digest pipeline.
-
-    Parameters
-    ----------
-    command_payload : dict
-        {
-          "request_id": str,
-          "telegram_chat_id": str,
-          "command": str,
-          "time_window": "since_last" | "24h" | "custom",
-          "start_time": optional ISO-8601,
-          "end_time": optional ISO-8601,
-          "groups_scope": "all" | "mapped_only" | "list",
-          "groups_list": optional list[str],
-        }
-
-    Returns
-    -------
-    dict  {"status": "success"|"error", "details": ...}
     """
     request_id = command_payload.get("request_id", str(uuid.uuid4()))
     chat_id = command_payload["telegram_chat_id"]
@@ -223,12 +206,12 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
         max_tasks = command_payload.get("max_tasks")
         message_types = normalize_message_types(command_payload.get("message_types"))
 
-        # 3 — Fetch messages (send QR photo to Telegram if headless session expired)
+        # 3 — Fetch messages
         def _send_qr_to_telegram(png_bytes: bytes) -> None:
             send_photo(
                 chat_id,
                 png_bytes,
-                "📱 جلسة واتساب تحتاج تسجيل دخول — امسح رمز QR من هاتفك خلال 90 ثانية:",
+                "\u200f📱 جلسة واتساب تحتاج تسجيل دخول — امسح رمز QR من هاتفك خلال 90 ثانية:",
             )
 
         logger.info(
@@ -245,7 +228,7 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
             message_limit=message_limit,
         )
 
-        # 4 — Filter by time window first, then rank & pick top-N important messages
+        # 4 — Filter
         logger.info("Applying time window filter across %d groups…", len(raw_groups))
         time_filtered = filter_by_time_window(raw_groups, time_window)
 
@@ -341,7 +324,7 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
                             },
                             "stats": {"relevant_msgs": 0, "senders": 0},
                             "summary_bullets": [
-                                "ℹ️ لا توجد رسائل مطابقة للنوع المختار ضمن الفترة المحددة."
+                                "\u200fℹ️ لا توجد رسائل مطابقة للنوع المختار ضمن الفترة المحددة."
                             ],
                             "announcements": [],
                             "action_items": [],
@@ -367,7 +350,6 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 return {"status": "success", "details": "no_relevant_messages"}
 
-            # 5 — Summarize relevant groups only (+ empty notices if enabled)
             if relevant_groups:
                 logger.info("Generating summaries via FreeLLMAPI (max_tasks=%s)…", max_tasks)
                 raw_digests = summarize(
@@ -408,7 +390,7 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
                         },
                         "stats": {"relevant_msgs": 0, "senders": 0},
                         "summary_bullets": [
-                            "ℹ️ لا توجد رسائل جامعية مطابقة ضمن الفترة المحددة."
+                            "\u200fℹ️ لا توجد رسائل جامعية مطابقة ضمن الفترة المحددة."
                         ],
                         "announcements": [],
                         "action_items": [],
@@ -427,19 +409,18 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
             },
         )
 
-        # 7 — Update state (only after successful send & non-fallback AI summary)
+        # 7 — Update state (only after successful send & non-error summary)
+        # Note: We now update state even for fallbacks to prevent processing loops.
         sent_status = {r["group_id"]: r["status"] for r in send_results}
         for digest in digests:
             gid = digest["group_id"]
             bullets = digest.get("summary_bullets") or []
             has_error = bool(bullets and str(bullets[0]).startswith("⚠️"))
-            is_fallback = digest.get("generation_mode") == "extractive_fallback"
-            if sent_status.get(gid) == "sent" and not has_error and not is_fallback:
+            if sent_status.get(gid) == "sent" and not has_error:
                 end_ts = digest["time_window"].get("end")
                 if end_ts:
                     update_state(gid, end_ts)
 
-        # Save artifact for debug / reproducibility
         _save_artifact(request_id, {
             "request_id": request_id,
             "time_window": time_window,
@@ -458,25 +439,22 @@ def run_digest(command_payload: dict[str, Any]) -> dict[str, Any]:
     except SessionExpiredError:
         logger.error("WhatsApp session expired")
         from execution.telegram_send_digest import _send_message
-
         _send_message(
             chat_id,
-            "⚠️ WhatsApp Web session expired. Please re-run and scan the QR code.",
+            "\u200f⚠️ انتهت صلاحية جلسة واتساب. يرجى إعادة التشغيل ومسح رمز QR.",
         )
         return {"status": "error", "details": "session_expired"}
 
     except FetchError as exc:
         logger.error("Fetch error: %s", exc)
         from execution.telegram_send_digest import _send_message
-
-        _send_message(chat_id, f"❌ Failed to fetch WhatsApp messages: {exc}")
+        _send_message(chat_id, f"\u200f❌ فشل جلب رسائل واتساب: {exc}")
         return {"status": "error", "details": str(exc)}
 
     except Exception as exc:
         logger.exception("Unexpected pipeline error")
         from execution.telegram_send_digest import _send_message
-
-        _send_message(chat_id, f"❌ Digest pipeline error: {exc}")
+        _send_message(chat_id, f"\u200f❌ خطأ غير متوقع في معالجة التلخيص: {exc}")
         return {"status": "error", "details": str(exc)}
 
 
@@ -494,18 +472,20 @@ def _resolve_time_window(payload: dict[str, Any]) -> dict[str, Any]:
         return {"mode": "all", "start": "", "end": now.isoformat()}
 
     if mode == "custom":
-        start_str = payload["start_time"]
-        end_str = payload["end_time"]
+        start_str = payload.get("start_time", "")
+        end_str = payload.get("end_time", "")
         try:
-            s_dt = datetime.fromisoformat(start_str)
-            if s_dt.tzinfo is None:
-                start_str = s_dt.replace(tzinfo=LOCAL_TZ).isoformat()
+            if start_str:
+                s_dt = datetime.fromisoformat(start_str)
+                if s_dt.tzinfo is None:
+                    start_str = s_dt.replace(tzinfo=LOCAL_TZ).isoformat()
         except ValueError:
             pass
         try:
-            e_dt = datetime.fromisoformat(end_str)
-            if e_dt.tzinfo is None:
-                end_str = e_dt.replace(tzinfo=LOCAL_TZ).isoformat()
+            if end_str:
+                e_dt = datetime.fromisoformat(end_str)
+                if e_dt.tzinfo is None:
+                    end_str = e_dt.replace(tzinfo=LOCAL_TZ).isoformat()
         except ValueError:
             pass
         return {"mode": "custom", "start": start_str, "end": end_str}
@@ -516,7 +496,7 @@ def _resolve_time_window(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("groups_list", [])
             if scope == "list"
             else (list(WHATSAPP_GROUP_MAP.keys()) or list(WHATSAPP_GROUP_NAMES))
-        )
+        ) # Note: If scope is 'all' but group is not in map, it won't find state.
         fallback_start = (now - timedelta(hours=24)).isoformat()
         per_group_start = {
             gid: (get_last_processed(gid) or fallback_start)
@@ -531,7 +511,6 @@ def _resolve_time_window(payload: dict[str, Any]) -> dict[str, Any]:
             "per_group_start": per_group_start,
         }
 
-    # Default: "24h" or any numeric-hour shorthand
     hours = 24
     if str(mode).endswith("h"):
         try:
