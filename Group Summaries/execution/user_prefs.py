@@ -1,6 +1,6 @@
-"""
 execution/user_prefs.py
 
+"""
 Thread-safe, persistent per-chat user preferences store (JSON) for
 selected WhatsApp groups, default time window, message limit, max summary
 tasks/bullets, and pending interactive input state.
@@ -74,14 +74,23 @@ def _resolve_store(store_path: Path | None) -> Path:
 
 
 def _read_all_unlocked(path: Path) -> dict[str, Any]:
+    """
+    Reads the JSON store. 
+    Raises ValueError or OSError if the file exists but is corrupted to prevent data loss.
+    """
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("Could not read user prefs store (%s): %s", path, exc)
-        return {}
+        content = path.read_text(encoding="utf-8").strip()
+        if not content:
+            return {}
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            raise ValueError("Store content is not a JSON object")
+        return data
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        logger.critical("CRITICAL: User prefs store corrupted or unreadable (%s): %s", path, exc)
+        raise
 
 
 def _write_all_unlocked(path: Path, data: dict[str, Any]) -> None:
@@ -120,11 +129,15 @@ def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def get_user_prefs(chat_id: str, store_path: Path | None = None) -> dict[str, Any]:
-    """Load and normalize preferences for `chat_id`."""
+    """Load and normalize preferences for `chat_id`. Returns defaults on failure."""
     path = _resolve_store(store_path)
     with _PREFS_LOCK:
-        all_prefs = _read_all_unlocked(path)
-        return _normalize_prefs(all_prefs.get(str(chat_id)))
+        try:
+            all_prefs = _read_all_unlocked(path)
+            return _normalize_prefs(all_prefs.get(str(chat_id)))
+        except Exception:
+            # On corruption, we return defaults for this session but don't overwrite the file yet
+            return default_prefs()
 
 
 def update_user_prefs(
@@ -134,6 +147,7 @@ def update_user_prefs(
     path = _resolve_store(store_path)
     cid = str(chat_id)
     with _PREFS_LOCK:
+        # If _read_all_unlocked raises, we don't proceed to write, preventing data loss
         all_prefs = _read_all_unlocked(path)
         current = _normalize_prefs(all_prefs.get(cid))
         merged = {**current, **updates}
