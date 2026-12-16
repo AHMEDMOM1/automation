@@ -86,23 +86,19 @@ def save_group_messages(
             added += 1
 
     # Atomic write
-    payload = {
-        "group_id": group_id,
-        "group_name": group_name,
-        "saved_at": datetime.now().isoformat(),
-        "message_count": len(existing),
-        "messages": existing,
-    }
-
     fd, tmp_path = tempfile.mkstemp(
         dir=str(_MESSAGES_DIR), suffix=".tmp", prefix="msg_"
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-        if filepath.exists():
-            filepath.unlink()
-        os.rename(tmp_path, str(filepath))
+            json.dump(payload := {
+                "group_id": group_id,
+                "group_name": group_name,
+                "saved_at": datetime.now().isoformat(),
+                "message_count": len(existing),
+                "messages": existing,
+            }, f, indent=2, ensure_ascii=False, default=str)
+        os.replace(tmp_path, filepath)
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -145,19 +141,20 @@ def load_group_messages(
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
             for msg in data.get("messages", []):
-                h = _content_hash(msg.get("text", ""))
-                if h in seen_hashes:
-                    continue
-                seen_hashes.add(h)
-
                 if since and msg.get("timestamp"):
                     try:
                         ts = datetime.fromisoformat(msg["timestamp"])
-                        if ts < since:
+                        # timestamp() interprets naive values in the local timezone
+                        # and converts aware values to the same absolute-time basis.
+                        if ts.timestamp() < since.timestamp():
                             continue
                     except ValueError:
                         pass
 
+                h = _content_hash(msg.get("text", ""))
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
                 all_msgs.append(msg)
         except (json.JSONDecodeError, OSError) as exc:
             logger.warning("Could not read %s: %s", filepath, exc)
