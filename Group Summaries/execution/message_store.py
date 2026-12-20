@@ -100,9 +100,7 @@ def save_group_messages(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-        if filepath.exists():
-            filepath.unlink()
-        os.rename(tmp_path, str(filepath))
+        os.replace(tmp_path, str(filepath))
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -153,9 +151,9 @@ def load_group_messages(
                 if since and msg.get("timestamp"):
                     try:
                         ts = datetime.fromisoformat(msg["timestamp"])
-                        if ts < since:
+                        if ts.timestamp() < since.timestamp():
                             continue
-                    except ValueError:
+                    except (ValueError, OSError, OverflowError):
                         pass
 
                 all_msgs.append(msg)
