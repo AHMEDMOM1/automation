@@ -101,7 +101,7 @@ def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     available = list(settings.WHATSAPP_GROUP_NAMES)
     if "selected_groups" in raw and isinstance(raw["selected_groups"], list):
-        wanted = set(raw["selected_groups"])
+        wanted = {group for group in raw["selected_groups"] if isinstance(group, str)}
         selected = [g for g in available if g in wanted]
     else:
         selected = defaults["selected_groups"]
