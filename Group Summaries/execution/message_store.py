@@ -86,23 +86,13 @@ def save_group_messages(
             added += 1
 
     # Atomic write
-    payload = {
-        "group_id": group_id,
-        "group_name": group_name,
-        "saved_at": datetime.now().isoformat(),
-        "message_count": len(existing),
-        "messages": existing,
-    }
-
     fd, tmp_path = tempfile.mkstemp(
         dir=str(_MESSAGES_DIR), suffix=".tmp", prefix="msg_"
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-        if filepath.exists():
-            filepath.unlink()
-        os.rename(tmp_path, str(filepath))
+        os.replace(tmp_path, str(filepath))
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -155,7 +145,7 @@ def load_group_messages(
                         ts = datetime.fromisoformat(msg["timestamp"])
                         if ts < since:
                             continue
-                    except ValueError:
+                    except (ValueError, TypeError):
                         pass
 
                 all_msgs.append(msg)
