@@ -33,13 +33,16 @@ def parse_arabic_int(raw: str) -> int | None:
     normalized = raw.translate(_DIGIT_MAP).strip()
     if not normalized or not normalized.isdigit():
         return None
-    return int(normalized)
+    try:
+        return int(normalized)
+    except ValueError:
+        return None
 
 
 def clamp_message_limit(value: Any) -> int:
     try:
         num = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         num = settings.LAST_N_MESSAGES
     return max(MIN_MESSAGE_LIMIT, min(num, MAX_MESSAGE_LIMIT))
 
@@ -47,7 +50,7 @@ def clamp_message_limit(value: Any) -> int:
 def clamp_max_tasks(value: Any) -> int:
     try:
         num = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         num = 0
     return max(MIN_MAX_TASKS, min(num, MAX_MAX_TASKS))
 
@@ -79,7 +82,7 @@ def _read_all_unlocked(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         logger.warning("Could not read user prefs store (%s): %s", path, exc)
         return {}
 
@@ -101,7 +104,7 @@ def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     available = list(settings.WHATSAPP_GROUP_NAMES)
     if "selected_groups" in raw and isinstance(raw["selected_groups"], list):
-        wanted = set(raw["selected_groups"])
+        wanted = {group for group in raw["selected_groups"] if isinstance(group, str)}
         selected = [g for g in available if g in wanted]
     else:
         selected = defaults["selected_groups"]
