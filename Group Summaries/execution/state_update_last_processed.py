@@ -37,7 +37,7 @@ def _load_state() -> dict[str, Any]:
 
 
 def _save_state(state: dict[str, Any]) -> None:
-    """Atomically write the state file (write-to-temp then rename)."""
+    """Atomically write the state file (write-to-temp then replace)."""
     path = _ensure_state_file()
     fd, tmp_path = tempfile.mkstemp(
         dir=str(path.parent), suffix=".tmp", prefix="state_"
@@ -45,13 +45,10 @@ def _save_state(state: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2, ensure_ascii=False)
-        # Atomic rename (on Windows this may raise if target exists,
-        # so we remove first)
-        if path.exists():
-            path.unlink()
-        os.rename(tmp_path, str(path))
+        # The temporary file is in the same directory, allowing an atomic
+        # replacement without first removing the existing state file.
+        os.replace(tmp_path, path)
     except Exception:
-        # Clean up temp file on error
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
