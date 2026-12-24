@@ -61,6 +61,7 @@ def default_prefs(available_groups: list[str] | None = None) -> dict[str, Any]:
     )
     return {
         "selected_groups": groups,
+        "chat_scope": "selected",  # "selected" | "all"
         "time_window": settings.DEFAULT_TIME_WINDOW,
         "message_limit": clamp_message_limit(settings.LAST_N_MESSAGES),
         "max_tasks": 0,
@@ -108,10 +109,14 @@ def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     tw = str(raw.get("time_window") or defaults["time_window"]).strip() or defaults["time_window"]
     awaiting = str(raw.get("awaiting_input") or "").strip()
+    chat_scope = str(raw.get("chat_scope") or defaults.get("chat_scope") or "selected").strip()
+    if chat_scope not in ("selected", "all"):
+        chat_scope = "selected"
 
     return {
         "selected_groups": selected,
         "time_window": tw,
+        "chat_scope": chat_scope,
         "message_limit": clamp_message_limit(raw.get("message_limit", defaults["message_limit"])),
         "max_tasks": clamp_max_tasks(raw.get("max_tasks", defaults["max_tasks"])),
         "message_types": settings.normalize_message_types(raw.get("message_types")),
