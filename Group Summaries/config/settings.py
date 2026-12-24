@@ -36,6 +36,7 @@ WA_DATA_DIR: Path = Path(
     os.getenv("WA_DATA_DIR", str(_PROJECT_ROOT / ".tmp" / "wa_data"))
 )
 NEONIZE_SYNC_WAIT: int = int(os.getenv("NEONIZE_SYNC_WAIT", "12"))
+NEONIZE_BACKLOG_MAX_WAIT: int = int(os.getenv("NEONIZE_BACKLOG_MAX_WAIT", "210"))
 
 # Browser profile directory (persists QR login between runs)
 SELENIUM_PROFILE_DIR: str = os.getenv(

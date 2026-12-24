@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 _NEONIZE_LOCK = threading.Lock()
 _DB_WRITE_LOCK = threading.Lock()
+_LAST_SYNC_STATE: dict[str, Any] = {}
 
 _SESSION_DB_NAME = "wa_session.db"
 _MESSAGES_DB_NAME = "wa_messages.db"
@@ -138,6 +139,25 @@ def _checkpoint_sqlite(db_path: Path, switch_to_delete: bool = False) -> None:
         logger.debug("SQLite checkpoint skipped for %s: %s", db_path.name, exc)
 
 
+def _set_sqlite_journal_mode(
+    db_path: Path, mode: str, synchronous: str | None = None
+) -> None:
+    """Switch SQLite journal mode cleanly (used for fast local SSD WAL vs SMB DELETE)."""
+    if not db_path.exists():
+        return
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5)
+        try:
+            conn.execute(f"PRAGMA journal_mode={mode};")
+            if synchronous:
+                conn.execute(f"PRAGMA synchronous={synchronous};")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug("SQLite journal_mode=%s skipped for %s: %s", mode, db_path.name, exc)
+
+
 def _prepare_work_dbs(persistent: Path, work: Path) -> tuple[Path, Path]:
     """Copy persistent SQLite files into the working directory before client start."""
     persistent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +176,9 @@ def _prepare_work_dbs(persistent: Path, work: Path) -> tuple[Path, Path]:
                     stale.unlink()
         if p_session.exists():
             shutil.copy2(p_session, w_session)
+            # Switch session DB to WAL on local container SSD so whatsmeow's
+            # concurrent goroutines do not hit `database is locked` during sync.
+            _set_sqlite_journal_mode(w_session, "WAL", synchronous="NORMAL")
         if p_msgs.exists():
             shutil.copy2(p_msgs, w_msgs)
 
@@ -176,7 +199,7 @@ def _persist_work_dbs(persistent: Path, work: Path, remove_session: bool = False
                 if path.exists():
                     path.unlink(missing_ok=True)
     elif work != persistent and w_session.exists():
-        _checkpoint_sqlite(w_session)
+        _checkpoint_sqlite(w_session, switch_to_delete=True)
         _atomic_copy(w_session, p_session)
         for suffix in ("-wal", "-shm"):
             sidecar = p_session.with_name(f"{p_session.name}{suffix}")
@@ -444,9 +467,11 @@ def _store_message_event(conn: sqlite3.Connection, ev: Any) -> int:
     sender_user = sender_jid.split("@")[0] if sender_jid else ""
     sender = str(getattr(info, "Pushname", "") or "").strip() or sender_user or "Unknown"
     msg_id = str(getattr(info, "ID", "") or "").strip()
+    if not msg_id:
+        return 0
     ts_epoch = _normalize_epoch(getattr(info, "Timestamp", 0))
 
-    _upsert_group(conn, group_jid, "")
+    _upsert_group(conn, group_jid, "", commit=False)
     _upsert_message(
         conn,
         group_jid=group_jid,
@@ -457,6 +482,7 @@ def _store_message_event(conn: sqlite3.Connection, ev: Any) -> int:
         ts_epoch=ts_epoch,
         quoted_id=quoted_id,
         quoted_text=quoted_text,
+        commit=True,
     )
     return 1
 
@@ -752,6 +778,38 @@ def _refresh_groups(client: Any, conn: sqlite3.Connection) -> None:
         logger.warning("Could not refresh joined WhatsApp groups: %s", exc)
 
 
+def _should_stop_sync_loop(
+    *,
+    offline_sync_done: bool,
+    offline_preview_total: int,
+    total_elapsed: float,
+    idle_elapsed: float,
+    min_wait: float,
+    base_max_wait: float,
+    backlog_max_wait: float,
+    logged_out: bool = False,
+) -> bool:
+    """Decide whether the Neonize sync watchdog should finish draining messages."""
+    if logged_out:
+        return True
+    if offline_sync_done and idle_elapsed >= 3.5:
+        return True
+    if (
+        not offline_sync_done
+        and offline_preview_total == 0
+        and total_elapsed >= min_wait
+        and idle_elapsed >= 5.0
+    ):
+        return True
+    if not offline_sync_done and offline_preview_total > 0:
+        if idle_elapsed >= 15.0:
+            return True
+        if total_elapsed >= backlog_max_wait:
+            return True
+        return False
+    return total_elapsed >= base_max_wait
+
+
 def _sync_session(
     mode: str,
     qr_callback: Callable[[bytes], None] | None = None,
@@ -936,24 +994,23 @@ def _sync_session(
                 return
 
             min_wait = max(sync_seconds, 18) if state["saw_qr_login"] else max(sync_seconds, 10)
-            max_wait = max(sync_seconds * 4, 60) if state["saw_qr_login"] else max(sync_seconds * 4, 48)
+            base_max_wait = max(sync_seconds * 4, 60) if state["saw_qr_login"] else max(sync_seconds * 4, 48)
+            backlog_max_wait = max(base_max_wait, int(settings.NEONIZE_BACKLOG_MAX_WAIT))
             conn_start = state["connect_time"] or time.monotonic()
             while not watchdog_stop.is_set():
                 now = time.monotonic()
                 idle_elapsed = now - state["last_activity"]
                 total_elapsed = now - conn_start
-                if state["logged_out"]:
-                    break
-                if offline_sync_done.is_set() and idle_elapsed >= 3.5:
-                    break
-                if (
-                    not offline_sync_done.is_set()
-                    and state["offline_preview_total"] == 0
-                    and total_elapsed >= min_wait
-                    and idle_elapsed >= 5.0
+                if _should_stop_sync_loop(
+                    offline_sync_done=offline_sync_done.is_set(),
+                    offline_preview_total=int(state["offline_preview_total"]),
+                    total_elapsed=total_elapsed,
+                    idle_elapsed=idle_elapsed,
+                    min_wait=min_wait,
+                    base_max_wait=base_max_wait,
+                    backlog_max_wait=backlog_max_wait,
+                    logged_out=bool(state["logged_out"]),
                 ):
-                    break
-                if total_elapsed >= max_wait:
                     break
                 watchdog_stop.wait(0.4)
 
@@ -1138,6 +1195,11 @@ def get_latest_archived_timestamps_by_group(
             check_path.unlink(missing_ok=True)
 
 
+def get_last_sync_state() -> dict[str, Any]:
+    """Return telemetry from the most recent Neonize sync attempt."""
+    return dict(_LAST_SYNC_STATE)
+
+
 def _sync_session_isolated(
     mode: str,
     qr_callback: Callable[[bytes], None] | None = None,
@@ -1164,7 +1226,8 @@ def _sync_session_isolated(
 
     project_root = Path(__file__).resolve().parent.parent
     sync_base = int(sync_wait if sync_wait is not None else settings.NEONIZE_SYNC_WAIT)
-    timeout_sec = int(login_timeout) + max(sync_base * 4, 60) + 35
+    backlog_cap = max(sync_base * 4, 60, int(settings.NEONIZE_BACKLOG_MAX_WAIT))
+    timeout_sec = int(login_timeout) + backlog_cap + 45
 
     proc = subprocess.Popen(
         cmd,
@@ -1318,12 +1381,14 @@ def fetch_messages_neonize(
         logger.warning("No target groups configured. Check WHATSAPP_GROUP_NAMES.")
         return []
 
-    _run_sync_session(
+    sync_state = _run_sync_session(
         mode="fetch",
         qr_callback=qr_callback,
         login_timeout=90 if qr_callback is not None else 35,
         data_dir=data_dir,
     )
+    _LAST_SYNC_STATE.clear()
+    _LAST_SYNC_STATE.update(sync_state or {})
 
     persistent = _persistent_dir(data_dir)
     work = _work_dir(persistent)

@@ -1995,6 +1995,142 @@ class NeonizeSyncAndTimeoutResilienceTests(unittest.TestCase):
             latest = wn.get_latest_archived_timestamp(data_dir=persistent)
             self.assertTrue(latest.startswith("2026-"))
 
+    def test_neonize_session_db_uses_wal_on_work_dir_and_delete_on_persist(self) -> None:
+        import sqlite3
+        from execution import whatsapp_neonize as wn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            persistent = Path(tmpdir) / "persist"
+            work = Path(tmpdir) / "work"
+            persistent.mkdir(parents=True, exist_ok=True)
+            p_session = persistent / "wa_session.db"
+            sconn = sqlite3.connect(str(p_session))
+            sconn.execute("CREATE TABLE whatsmeow_device (jid TEXT PRIMARY KEY)")
+            sconn.execute("INSERT INTO whatsmeow_device (jid) VALUES ('90500@s.whatsapp.net')")
+            sconn.execute("PRAGMA journal_mode=DELETE;")
+            sconn.commit()
+            sconn.close()
+
+            w_session, _ = wn._prepare_work_dbs(persistent, work)
+            chk_work = sqlite3.connect(str(w_session))
+            try:
+                self.assertEqual(chk_work.execute("PRAGMA journal_mode;").fetchone()[0].lower(), "wal")
+            finally:
+                chk_work.close()
+
+            wn._persist_work_dbs(persistent, work)
+            self.assertFalse((persistent / "wa_session.db-wal").exists())
+            self.assertFalse((persistent / "wa_session.db-shm").exists())
+            chk_pers = sqlite3.connect(str(p_session))
+            try:
+                self.assertEqual(chk_pers.execute("PRAGMA journal_mode;").fetchone()[0].lower(), "delete")
+                self.assertEqual(chk_pers.execute("SELECT COUNT(*) FROM whatsmeow_device").fetchone()[0], 1)
+            finally:
+                chk_pers.close()
+
+    def test_neonize_watchdog_drains_large_offline_backlog_and_notices_incomplete_sync(self) -> None:
+        from execution import whatsapp_neonize as wn
+
+        # Active backlog must NOT stop at base_max_wait (48s)
+        self.assertFalse(
+            wn._should_stop_sync_loop(
+                offline_sync_done=False,
+                offline_preview_total=1945,
+                total_elapsed=55.0,
+                idle_elapsed=0.5,
+                min_wait=12.0,
+                base_max_wait=48.0,
+                backlog_max_wait=210.0,
+            )
+        )
+        # Active backlog stops on stall (idle >= 15s) or backlog ceiling (210s)
+        self.assertTrue(
+            wn._should_stop_sync_loop(
+                offline_sync_done=False,
+                offline_preview_total=1945,
+                total_elapsed=55.0,
+                idle_elapsed=15.0,
+                min_wait=12.0,
+                base_max_wait=48.0,
+                backlog_max_wait=210.0,
+            )
+        )
+        self.assertTrue(
+            wn._should_stop_sync_loop(
+                offline_sync_done=False,
+                offline_preview_total=1945,
+                total_elapsed=210.0,
+                idle_elapsed=0.2,
+                min_wait=12.0,
+                base_max_wait=48.0,
+                backlog_max_wait=210.0,
+            )
+        )
+        # Completed sync exits promptly after 3.5s idle
+        self.assertTrue(
+            wn._should_stop_sync_loop(
+                offline_sync_done=True,
+                offline_preview_total=1945,
+                total_elapsed=30.0,
+                idle_elapsed=3.6,
+                min_wait=12.0,
+                base_max_wait=48.0,
+                backlog_max_wait=210.0,
+            )
+        )
+        # Caught-up sync with no offline preview exits after min_wait + 5s idle
+        self.assertTrue(
+            wn._should_stop_sync_loop(
+                offline_sync_done=False,
+                offline_preview_total=0,
+                total_elapsed=12.5,
+                idle_elapsed=5.1,
+                min_wait=12.0,
+                base_max_wait=48.0,
+                backlog_max_wait=210.0,
+            )
+        )
+
+        # Verify empty-window notice reports incomplete backlog truthfully with RTL marks
+        raw_empty = [{"group_id": "g1", "group_name": "Yazılım 2. Öğretim 3. Sınıf", "messages": []}]
+        fake_scoped = {"Yazılım 2. Öğretim 3. Sınıf": "2026-12-21T14:46:47+03:00"}
+        with mock.patch.object(dp, "SEND_EMPTY_GROUPS", False), mock.patch.object(
+            dp, "WHATSAPP_SOURCE", "neonize"
+        ), mock.patch.object(
+            dp, "_wake_llm_server_async"
+        ), mock.patch.object(
+            dp, "_dispatch_fetch_messages", return_value=raw_empty
+        ), mock.patch(
+            "execution.whatsapp_neonize.get_last_sync_state",
+            return_value={"offline_preview_total": 1945, "offline_sync_done": False, "live_msgs_stored": 136},
+        ), mock.patch(
+            "execution.whatsapp_neonize.get_latest_archived_timestamps_by_group",
+            return_value=fake_scoped,
+        ), mock.patch(
+            "execution.telegram_send_digest._send_message", return_value=1
+        ) as m_send:
+            res = dp.run_digest({
+                "request_id": "backlog-incomplete-test",
+                "telegram_chat_id": "6189175988",
+                "time_window": "24h",
+                "message_limit": 100,
+                "message_types": ["courses", "cancellations"],
+            })
+
+        self.assertEqual(res, {"status": "success", "details": "no_relevant_messages"})
+        notice_txt = m_send.call_args.args[1]
+        markup = m_send.call_args.kwargs.get("reply_markup")
+        self.assertIn("لم تكتمل مزامنة الرسائل المتراكمة", notice_txt)
+        self.assertIn("1945", notice_txt)
+        self.assertIn("136", notice_txt)
+        self.assertNotIn("لم تصل أي رسائل جديدة", notice_txt)
+        for ln in notice_txt.splitlines():
+            if ln:
+                self.assertTrue(ln.startswith("\u200F"), f"Missing RTL mark: {ln!r}")
+        first_btn = markup["inline_keyboard"][0][0]
+        self.assertEqual(first_btn["callback_data"], "run_tw:24h")
+        self.assertIn("إكمال المزامنة", first_btn["text"])
+
     def test_neonize_isolated_subprocess_qr_result_and_crash_131_handling(self) -> None:
         from execution import whatsapp_neonize as wn
         from execution.whatsapp_errors import FetchError, SessionExpiredError

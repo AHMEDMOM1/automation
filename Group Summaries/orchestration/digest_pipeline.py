@@ -102,20 +102,26 @@ def _format_ts_rtl(ts_iso: str) -> str:
     return raw
 
 
-def _build_empty_window_keyboard() -> dict[str, Any]:
-    """Provide one-click time-window expansion buttons when no messages match the current window."""
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "⏱ آخر 24 ساعة", "callback_data": "run_tw:24h"},
-                {"text": "⏱ آخر 48 ساعة", "callback_data": "run_tw:48h"},
-            ],
-            [
-                {"text": "⏱ آخر 7 أيام", "callback_data": "run_tw:168h"},
-                {"text": "📋 فتح لوحة التلخيص", "callback_data": "back_main"},
-            ],
-        ]
-    }
+def _build_empty_window_keyboard(
+    retry_mode: str = "",
+) -> dict[str, Any]:
+    """Provide one-click time-window expansion (and backlog resume) buttons."""
+    rows: list[list[dict[str, str]]] = []
+    if retry_mode:
+        rows.append([
+            {"text": "🔄 إكمال المزامنة وإعادة التلخيص", "callback_data": f"run_tw:{retry_mode}"}
+        ])
+    rows.extend([
+        [
+            {"text": "⏱ آخر 24 ساعة", "callback_data": "run_tw:24h"},
+            {"text": "⏱ آخر 48 ساعة", "callback_data": "run_tw:48h"},
+        ],
+        [
+            {"text": "⏱ آخر 7 أيام", "callback_data": "run_tw:168h"},
+            {"text": "📋 فتح لوحة التلخيص", "callback_data": "back_main"},
+        ],
+    ])
+    return {"inline_keyboard": rows}
 
 
 def _send_empty_window_notice(
@@ -128,18 +134,42 @@ def _send_empty_window_notice(
     from execution.telegram_send_digest import _send_message
 
     total_raw = sum(int(g.get("total_in_window", 0)) for g in filtered_all)
-    win_lbl = _format_window_label(str((time_window or {}).get("mode") or ""))
+    win_mode = str((time_window or {}).get("mode") or "")
+    win_lbl = _format_window_label(win_mode)
     selected_names = [
         str(g.get("group_name") or "").strip()
         for g in filtered_all
         if str(g.get("group_name") or "").strip()
     ]
     lines: list[str] = []
+    incomplete_backlog = False
+    retry_mode = ""
 
     if total_raw == 0:
-        lines.append(
-            f"\u200Fℹ️ لم تصل أي رسائل جديدة في المجموعات المختارة خلال الفترة المحددة ({win_lbl})."
-        )
+        sync_state: dict[str, Any] = {}
+        if WHATSAPP_SOURCE.lower() == "neonize":
+            try:
+                from execution.whatsapp_neonize import get_last_sync_state
+
+                sync_state = get_last_sync_state() or {}
+            except Exception:
+                sync_state = {}
+
+        preview_total = int(sync_state.get("offline_preview_total") or 0)
+        live_stored = int(sync_state.get("live_msgs_stored") or 0)
+        incomplete_backlog = preview_total > 0 and not bool(sync_state.get("offline_sync_done"))
+
+        if incomplete_backlog:
+            retry_mode = win_mode if win_mode in ("6h", "12h", "24h", "48h", "168h", "since_last", "all") else "24h"
+            lines.append(
+                f"\u200F⚠️ لم تكتمل مزامنة الرسائل المتراكمة مع واتساب بعد "
+                f"(قرابة {preview_total} رسالة في الانتظار، وتم حفظ {live_stored} رسالة جديدة في هذه الجولة)."
+            )
+        else:
+            lines.append(
+                f"\u200Fℹ️ لم تصل أي رسائل جديدة في المجموعات المختارة خلال الفترة المحددة ({win_lbl})."
+            )
+
         if WHATSAPP_SOURCE.lower() == "neonize":
             try:
                 from execution.whatsapp_neonize import (
@@ -149,7 +179,12 @@ def _send_empty_window_notice(
 
                 per_group = get_latest_archived_timestamps_by_group(selected_names)
                 if per_group:
-                    lines.append("\u200F🕒 آخر نشاط مسجّل في المجموعات المختارة:")
+                    label_hdr = (
+                        "\u200F🕒 آخر نشاط وصل حتى الآن في المجموعات المختارة:"
+                        if incomplete_backlog
+                        else "\u200F🕒 آخر نشاط مسجّل في المجموعات المختارة:"
+                    )
+                    lines.append(label_hdr)
                     for gname, ts in per_group.items():
                         lines.append(f"\u200F📌 {gname}: {_format_ts_rtl(ts)}")
                 else:
@@ -160,7 +195,11 @@ def _send_empty_window_notice(
                         )
             except Exception:
                 pass
-        lines.append("\u200F💡 يمكنك توسيع الفترة الزمنية مباشرةً من الأزرار أدناه:")
+        lines.append(
+            "\u200F💡 اضغط «إكمال المزامنة» لاستئناف سحب بقية الرسائل، أو وسّع الفترة من الأزرار أدناه:"
+            if incomplete_backlog
+            else "\u200F💡 يمكنك توسيع الفترة الزمنية مباشرةً من الأزرار أدناه:"
+        )
     else:
         norm_types = normalize_message_types(message_types)
         if norm_types != ["all_important"]:
@@ -179,7 +218,7 @@ def _send_empty_window_notice(
     _send_message(
         chat_id,
         "\n".join(lines),
-        reply_markup=_build_empty_window_keyboard(),
+        reply_markup=_build_empty_window_keyboard(retry_mode=retry_mode),
     )
 
 
