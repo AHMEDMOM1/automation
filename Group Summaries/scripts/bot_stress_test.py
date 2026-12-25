@@ -210,8 +210,11 @@ def validate_rendered_digest_contract(
     full_text = f"{header}\n{body}"
 
     for label, txt in (("header", header), ("body", body)):
+        if txt.count("<blockquote>") != txt.count("</blockquote>"):
+            issues.append(f"{label} has unbalanced <blockquote> tags")
         for line in txt.splitlines():
-            if line and not line.startswith("━") and not line.startswith("\u200F"):
+            chk = line[len("<blockquote>"):] if line.startswith("<blockquote>") else line
+            if chk and not chk.startswith("━") and not chk.startswith("\u200F"):
                 issues.append(f"{label} line missing RTL mark: {line[:60]!r}")
 
     if "538 111 22 33" in full_text or "05559876543" in full_text:

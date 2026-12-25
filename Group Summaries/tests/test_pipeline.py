@@ -223,7 +223,7 @@ class SummarizerAndFormatterTests(unittest.TestCase):
             [{"stats": {"relevant_msgs": 3}}, {"stats": {"relevant_msgs": 2}}]
         )
         self.assertIn("ملخص مجموعات جامعة الفرات", header)
-        self.assertTrue(header.startswith("\u200F"))
+        self.assertTrue(header.lstrip("<blockquote>").startswith("\u200F"))
 
         body = tg._format_digest(
             {
@@ -238,9 +238,10 @@ class SummarizerAndFormatterTests(unittest.TestCase):
         )
         self.assertNotIn("+90 538 123 45 67", body)
         self.assertIn("[redacted]", body)
-        self.assertIn("📝 *الملخص:*", body)
-        self.assertIn("📢 *الإعلانات والمواعيد:*", body)
-        self.assertIn("⚡ *المطلوب منك:*", body)
+        self.assertIn("📝 <b>الملخص:</b>", body)
+        self.assertIn("📢 <b>الإعلانات والمواعيد:</b>", body)
+        self.assertIn("⚡ <b>المطلوب منك:</b>", body)
+        self.assertEqual(body.count("<blockquote>"), body.count("</blockquote>"))
 
         chunks = tg._chunk_text("line\n" * 200, 100)
         self.assertTrue(all(len(c) <= 100 for c in chunks))

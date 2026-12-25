@@ -192,7 +192,7 @@ def _format_msg_line(
     quote = str(m.get("quoted_text") or "").strip()
     q_part = f" [اقتباس: {quote[:90]}]" if quote else ""
     s1_part = " [مطابق]" if (show_stage1 and m.get("stage1_hit")) else ""
-    return f"MSG#{i+1} [{ts_lbl}] {m.get('sender', 'Unknown')}: {txt}{q_part}{s1_part}"
+    return f"• ({ts_lbl}) {m.get('sender', 'Unknown')}: {txt}{q_part}{s1_part}"
 
 
 def _compact_semantic_messages(messages: list[dict[str, Any]], max_keep: int = 18) -> list[dict[str, Any]]:
@@ -251,12 +251,20 @@ def _build_prompt(
         else ""
     )
 
-    clarity_rules = (
-        "- اكتب بعربية فصحى سلسة ومباشرة دون ركاكة أو عبارات مبهمة (لا تكتب اقتراح سياقي).\n"
-        "- ترجم المصطلحات الأكاديمية للعربية (مثل Lab ← المختبر، hoca ← الأستاذ أو المحاضر وتجنب كتابة هوقا، Kalite ← الجودة، İş yeri ← التدريب الميداني، devamsızlık ← الغياب، föy ← ملف التطبيق، dataset ← مجموعة البيانات) وأبقِ فقط أسماء الأساتذة والملفات والاختصارات (Classroom/Colab/VTYS) باللاتينية.\n"
-        "- اذكر النتيجة النهائية والجواب بوضوح، وافصل بين أرقام الواجبات/الأسابيع (11، 12، 13) وبين التواريخ.\n"
-        "- صِغ كل عنصر في summary_bullets كـ «عنوان قصير: ملخص واضح من جملة أو جملتين»، وامنع التكرار بين الأقسام الثلاثة (announcements للمواعيد الرسمية، action_items لمهام قصيرة تبدأ بفعل)."
-    )
+    if compact:
+        clarity_rules = (
+            "- اكتب بعربية فصحى سلسة دون أرقام مرجعية أو عناوين إنجليزية أو حروف صينية.\n"
+            "- ترجم (Lab ← المختبر، hoca ← الأستاذ، Mikro ← المعالجات الدقيقة، Güz ← الخريف، Şubesi ← الشعبة).\n"
+            "- صِغ كل عنصر كـ «عنوان عربي: ملخص قصير» ولا تكتب نقاطاً سلبية فارغة."
+        )
+    else:
+        clarity_rules = (
+            "- اكتب بعربية فصحى سلسة ومباشرة دون ركاكة أو عبارات مبهمة.\n"
+            "- ترجم المصطلحات للعربية (Lab ← المختبر، hoca ← الأستاذ، Mikro ← المعالجات الدقيقة، Güz ← الخريف، Şubesi ← الشعبة، Kalite ← الجودة، İş yeri ← التدريب الميداني، devamsızlık ← الغياب، föy ← ملف التطبيق، dataset ← مجموعة البيانات) وأبقِ أسماء الأساتذة والملفات باللاتينية.\n"
+            "- يُمنع كتابة أرقام مرجعية للرسائل أو دمج حروف عربية مع لاتينية أو كلمات إنجليزية (whether) أو حروف صينية.\n"
+            "- اذكر المادة والأستاذ والموعد والنتيجة بوضوح، وافصل بين أرقام الواجبات والتواريخ.\n"
+            "- صِغ summary_bullets كـ «عنوان عربي قصير: ملخص واضح» دون عناوين إنجليزية أو نقاط سلبية حشوية («لم يتم ذكر أي عطل»)، وامنع التكرار بين الأقسام."
+        )
 
     if use_semantic:
         if len(active_types) == 1 and not compact:
@@ -264,7 +272,7 @@ def _build_prompt(
             cat_block = f"- {MESSAGE_TYPE_DEFS[c]['label']}: {MESSAGE_TYPE_DEFS[c].get('semantic_hint', '')}"
         else:
             cat_block = (
-                f"- الفئات: {format_message_types_label(active_types)}\n"
+                f"- الفئات المطلوبة فقط: {format_message_types_label(active_types)}\n"
                 "- يشمل السؤال والجواب الضمني مثل الاستفسار عن وجود درس والرد بـ لا/Yok."
             )
         return f"""لخّص الرسائل المطابقة دلالياً وسياقياً للفئات التالية من مجموعة {group['group_name']} ({msg_count} من أصل {total_in_window} رسالة) بالعربية الفصحى السلسة:
@@ -275,9 +283,10 @@ def _build_prompt(
 
 القواعد:
 {clarity_rules}
+- ركّز حصراً على الرسائل التي تمس الفئات المطلوبة (وخاصةً الموسومة بـ [مطابق]) وتجاهل الدردشة الجانبية أو المواضيع خارج هذه الفئات.
 - ممنوع ذكر أرقام الهواتف أو عبارات قالب؛ لخّص فقط ما يخص الفئات المطلوبة من 1 إلى {cap} نقطة، وإذا لم يوجد شيء مطابق لا صراحةً ولا ضمناً أعد "has_matching_content": false ومصفوفات فارغة.{explicit_cap_rule}
 أعد كائن JSON واحداً فقط يبدأ بـ {{ وينتهي بـ }} بالمفاتيح:
-"has_matching_content" (bool), "matched_msg_numbers" (array[int]), "summary_bullets" (array[str]), "announcements" (array[{{"title","date","details"}}]), "action_items" (array[str]).
+"has_matching_content" (bool), "matched_count" (int), "summary_bullets" (array[str]), "announcements" (array[{{"title","date","details"}}]), "action_items" (array[str]).
 """
 
     if active_types != ["all_important"]:
@@ -291,7 +300,7 @@ def _build_prompt(
 
     return f"""لخّص جميع الرسائل التالية من مجموعة جامعة الفرات بالعربية الفصحى السلسة والواضحة.{selection_note}{type_focus_rule}
 
-المجموعة: {group['group_name']} ({msg_count} رسالة مرقمة MSG#1..MSG#{msg_count})
+المجموعة: {group['group_name']} ({msg_count} رسالة خلال الفترة)
 الرسائل:
 {messages_text}
 
@@ -346,6 +355,37 @@ _EMPTY_DATE_VALUES = {
 }
 
 
+_INTERNAL_MSG_REF_RE = re.compile(r"\bMSG\s*#\s*\d+", re.IGNORECASE)
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\u0400-\u04FF]")
+_NEGATIVE_FILLER_RE = re.compile(
+    r"^(?:[^:\n]{2,40}:\s*)?(?:لم يتم (?:ذكر|الإبلاغ عن|العثور على)\s+أي\s+[^\n]+|لا (?:توجد|يوجد)\s+(?:أي\s+)?(?:عطل|إلغاء|ملفات|رسائل|تغييرات|تأجيل|إعلانات)(?:\s+(?:مذكور|مذكورة|معلن|معلنة))?(?:\s+في الرسائل|\s+خلال الفترة)?)\.?$",
+    re.IGNORECASE,
+)
+_ENGLISH_TOPIC_ALIASES: dict[str, str] = {
+    "material": "المواد والملفات",
+    "materials": "المواد والملفات",
+    "files/slides": "الملفات والسلايدات",
+    "files & slides": "الملفات والسلايدات",
+    "slides": "الملفات والسلايدات",
+    "cancellation/postponement": "إلغاء أو تأجيل",
+    "cancellations": "إلغاء أو تأجيل",
+    "break/holiday": "العطل والإجازات",
+    "holidays": "العطل والإجازات",
+    "holiday": "العطل والإجازات",
+    "implicit q&a": "استفسارات وردود",
+    "q&a": "استفسارات وردود",
+    "attendance/codes": "الحضور والأكواد",
+    "attendance": "الحضور والأكواد",
+    "exams/questions": "الامتحانات والأسئلة",
+    "exams": "الامتحانات والأسئلة",
+    "assignments/projects": "الواجبات والمشاريع",
+    "assignments": "الواجبات والمشاريع",
+    "professors": "تنويهات الأساتذة",
+    "summary": "ملخص",
+    "note": "ملاحظة",
+}
+
+
 def _strip_markdown_fences(raw_text: str) -> str:
     """Remove optional ```json ... ``` wrappers around an LLM response."""
     text = raw_text.strip()
@@ -366,15 +406,19 @@ def _strip_reasoning_blocks(raw_text: str) -> str:
 
 
 def _bullets_look_invalid(bullets: list[str]) -> bool:
-    """Detect empty bullets, punctuation-only noise, template echoes, or leaked reasoning."""
+    """Detect empty bullets, MSG# ref leaks, CJK leaks, negative-only filler, or English monologues."""
     cleaned_bullets = [str(b).strip() for b in bullets if str(b).strip()]
     if not cleaned_bullets:
         return True
     if all(not any(ch.isalnum() for ch in b) for b in cleaned_bullets):
         return True
+    if all(_NEGATIVE_FILLER_RE.match(b) for b in cleaned_bullets):
+        return True
     joined = "\n".join(cleaned_bullets)
     low = joined.lower()
     if any(marker in low for marker in _PROMPT_LEAK_MARKERS):
+        return True
+    if _INTERNAL_MSG_REF_RE.search(joined) or _FOREIGN_SCRIPT_RE.search(joined):
         return True
     arabic = sum(1 for ch in joined if "\u0600" <= ch <= "\u06FF")
     latin = sum(1 for ch in joined if ch.isascii() and ch.isalpha())
@@ -384,7 +428,7 @@ def _bullets_look_invalid(bullets: list[str]) -> bool:
 
 
 def _result_looks_invalid(candidate: dict[str, Any]) -> bool:
-    """Reject summary payloads whose bullets, announcements, or action items echo placeholders."""
+    """Reject summary payloads with MSG# refs, CJK script leaks, or placeholder echoes."""
     bullets = [str(b) for b in (candidate.get("summary_bullets") or [])]
     if _bullets_look_invalid(bullets):
         return True
@@ -398,7 +442,10 @@ def _result_looks_invalid(candidate: dict[str, Any]) -> bool:
         else:
             extra_parts.append(str(ann))
 
-    extra_low = "\n".join(extra_parts).lower()
+    extra_joined = "\n".join(extra_parts)
+    if _INTERNAL_MSG_REF_RE.search(extra_joined) or _FOREIGN_SCRIPT_RE.search(extra_joined):
+        return True
+    extra_low = extra_joined.lower()
     return any(marker in extra_low for marker in _PROMPT_LEAK_MARKERS)
 
 
@@ -426,21 +473,44 @@ def _strip_md_wrappers(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def _clean_summary_text(text: str) -> str:
+    """Strip markdown clutter, translate leaked English category labels, and fix joined words."""
+    cleaned = _strip_md_wrappers(text)
+    if not cleaned:
+        return ""
+    if ":" in cleaned:
+        head, tail = cleaned.split(":", 1)
+        alias = _ENGLISH_TOPIC_ALIASES.get(head.strip().lower())
+        if alias:
+            cleaned = f"{alias}: {tail.strip()}"
+    # Separate glued English words and translate common academic English/mixed leaks
+    cleaned = re.sub(r"([\u0600-\u06FF])([A-Za-zçğıöşüÇĞİÖŞÜ])", r"\1 \2", cleaned)
+    cleaned = re.sub(r"([A-Za-zçğıöşüÇĞİÖŞÜ])([\u0600-\u06FF])", r"\1 \2", cleaned)
+    cleaned = re.sub(r"\blaboratory\b", "المختبر", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bwhether\b", "ما إذا كان", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("غ üz", "الخريف").replace("غüz", "الخريف")
+    cleaned = cleaned.replace("شوب ası", "الشعبة").replace("شوبası", "الشعبة")
+    cleaned = cleaned.replace("هوقا", "الأستاذ")
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 def _sanitize_llm_result(candidate: dict[str, Any]) -> dict[str, Any]:
-    """Normalize validated LLM summary fields, strip markdown clutter, and deduplicate items."""
-    clean_bullets = _dedupe_text_items(
-        [_strip_md_wrappers(str(b)) for b in (candidate.get("summary_bullets") or [])]
+    """Normalize validated LLM summary fields, strip noise/negative filler, and deduplicate items."""
+    raw_bullets = _dedupe_text_items(
+        [_clean_summary_text(str(b)) for b in (candidate.get("summary_bullets") or [])]
     )
+    substantive_bullets = [b for b in raw_bullets if not _NEGATIVE_FILLER_RE.match(b)]
+    clean_bullets = substantive_bullets or raw_bullets
     clean_actions = _dedupe_text_items(
-        [_strip_md_wrappers(str(a)) for a in (candidate.get("action_items") or [])]
+        [_clean_summary_text(str(a)) for a in (candidate.get("action_items") or [])]
     )
     clean_announcements: list[dict[str, Any]] = []
     seen_anns: set[str] = set()
     for ann in candidate.get("announcements") or []:
         if not isinstance(ann, dict):
             continue
-        title = _strip_md_wrappers(str(ann.get("title") or ""))
-        details = _strip_md_wrappers(str(ann.get("details") or ""))
+        title = _clean_summary_text(str(ann.get("title") or ""))
+        details = _clean_summary_text(str(ann.get("details") or ""))
         if not title and not details:
             continue
         ann_key = re.sub(r"[\s.،,:؛!؟\-–—]+", " ", f"{title}|{details}").strip().casefold()
@@ -466,6 +536,8 @@ def _sanitize_llm_result(candidate: dict[str, Any]) -> dict[str, Any]:
         out["has_matching_content"] = bool(candidate.get("has_matching_content"))
     if isinstance(candidate.get("matched_msg_numbers"), list):
         out["matched_msg_numbers"] = list(candidate["matched_msg_numbers"])
+    if isinstance(candidate.get("matched_count"), int):
+        out["matched_count"] = int(candidate["matched_count"])
     return out
 
 
@@ -808,8 +880,11 @@ def _summarize_single_group(
         "senders": group["unique_senders"],
     }
     matched_nums = llm_result.get("matched_msg_numbers")
+    matched_cnt = llm_result.get("matched_count")
     if semantic_filter and isinstance(matched_nums, list) and matched_nums:
         stats["relevant_msgs"] = min(len(matched_nums), len(group["messages"]))
+    elif semantic_filter and isinstance(matched_cnt, int) and matched_cnt > 0:
+        stats["relevant_msgs"] = min(matched_cnt, len(group["messages"]))
     if "total_in_window" in group:
         stats["total_in_window"] = group["total_in_window"]
     if "important_found" in group:

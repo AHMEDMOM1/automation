@@ -377,13 +377,19 @@ class SummarizerAndFormatterMatrixTests(unittest.TestCase):
                         self.assertEqual(len(d["summary_bullets"]), 12)
 
     def test_rtl_scrubbing_and_chunking_matrix(self) -> None:
+        def _has_rtl(ln: str) -> bool:
+            s = ln
+            if s.startswith("<blockquote>"):
+                s = s[len("<blockquote>"):]
+            return s.startswith("\u200F")
+
         header = tg._format_header(
             [{"stats": {"relevant_msgs": 5}}],
             meta={"message_limit": 50, "max_tasks": 8},
         )
         for line in header.splitlines():
             if line and not line.startswith("━"):
-                self.assertTrue(line.startswith("\u200F"), f"Missing RTL mark in header line: {line!r}")
+                self.assertTrue(_has_rtl(line), f"Missing RTL mark in header line: {line!r}")
 
         sample_digest = {
             "group_name": "Fırat Software +90 538 111 22 33",
@@ -415,9 +421,9 @@ class SummarizerAndFormatterMatrixTests(unittest.TestCase):
 
         for line in rendered.splitlines():
             if line and not line.startswith("━"):
-                self.assertTrue(line.startswith("\u200F"), f"Missing RTL mark in digest line: {line!r}")
+                self.assertTrue(_has_rtl(line), f"Missing RTL mark in digest line: {line!r}")
 
-        # Oversized digest (10,000+ chars) chunking invariant
+        # Oversized digest (10,000+ chars) HTML-safe chunking invariant
         big_digest = {
             "group_name": "المجموعة الكبيرة",
             "stats": {"relevant_msgs": 200, "senders": 20},
@@ -430,7 +436,13 @@ class SummarizerAndFormatterMatrixTests(unittest.TestCase):
         chunks = tg._chunk_text(big_text, tg.MAX_MESSAGE_LENGTH)
         self.assertGreaterEqual(len(chunks), 3)
         self.assertTrue(all(len(c) <= tg.MAX_MESSAGE_LENGTH for c in chunks))
-        self.assertEqual("".join(c.replace("\n", "") for c in chunks), big_text.replace("\n", ""))
+        for ch in chunks:
+            self.assertEqual(ch.count("<blockquote>"), ch.count("</blockquote>"))
+            self.assertEqual(ch.count("<b>"), ch.count("</b>"))
+        self.assertEqual(
+            "".join(tg._strip_html_tags(c).replace("\n", "") for c in chunks),
+            tg._strip_html_tags(big_text).replace("\n", ""),
+        )
 
 
 class BotUIAndWebhookMatrixTests(tornado.testing.AsyncHTTPTestCase):
@@ -989,7 +1001,8 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("2026-12-01", rendered)
         for line in rendered.splitlines():
             if line and not line.startswith("━"):
-                self.assertTrue(line.startswith("\u200F"), f"Missing RTL mark: {line!r}")
+                chk = line[len("<blockquote>"):] if line.startswith("<blockquote>") else line
+                self.assertTrue(chk.startswith("\u200F"), f"Missing RTL mark: {line!r}")
         m_state.assert_not_called()
 
     def test_digest_layout_spacing_bidi_date_line_and_bold_topics(self) -> None:
@@ -1029,21 +1042,22 @@ class AuditRegressionTests(unittest.TestCase):
         rendered = tg._format_digest(digest_clean)
         lines = rendered.splitlines()
 
-        # Titled Arabic bullets split cleanly onto numbered bold headline + indented body with blank separator
-        self.assertIn("\u200F1. *مختبر الذكاء الاصطناعي:*", lines)
-        self.assertIn("\u200F1. *واجب الذكاء الاصطناعي والأنظمة الخبيرة*", lines)
+        # Titled Arabic bullets split cleanly onto framed HTML numbered headline + indented body
+        self.assertIn("<b>مختبر الذكاء الاصطناعي:</b>", rendered)
+        self.assertIn("1. 🔔 <b>واجب الذكاء الاصطناعي والأنظمة الخبيرة</b>", "\n".join(lines))
         # Date sits on its own dedicated RTL line rather than scrambled inline
         self.assertIn("\u200F   🗓 الموعد: 2026-11-27", lines)
-        self.assertIn("\u200F   ↳ التسليم عبر Classroom للتمرين 11 و12 و13 حتى الساعة 23:59.", lines)
-        self.assertIn("\u200F1. ✅ إحضار وثيقة التدريب الميداني للتوقيع من الأستاذ Resul.", lines)
-        # Phone scrubbed, unbalanced underscore cleaned, zero unbalanced Markdown markers
+        self.assertIn("\u200F   ↳ التسليم عبر Classroom للتمرين 11 و12 و13 حتى الساعة 23:59.</blockquote>", lines)
+        self.assertIn("<blockquote>\u200F1. ✅ إحضار وثيقة التدريب الميداني للتوقيع من الأستاذ Resul.</blockquote>", lines)
+        # Phone scrubbed, unbalanced underscore cleaned, HTML tags strictly balanced
         self.assertNotIn("05381234567", rendered)
         self.assertIn("[redacted]", rendered)
-        self.assertEqual(rendered.count("*") % 2, 0)
-        self.assertEqual(rendered.count("_") % 2, 0)
+        self.assertEqual(rendered.count("<blockquote>"), rendered.count("</blockquote>"))
+        self.assertEqual(rendered.count("<b>"), rendered.count("</b>"))
         for ln in lines:
             if ln and not ln.startswith("━"):
-                self.assertTrue(ln.startswith("\u200F"), f"Missing RTL mark: {ln!r}")
+                chk = ln[len("<blockquote>"):] if ln.startswith("<blockquote>") else ln
+                self.assertTrue(chk.startswith("\u200F"), f"Missing RTL mark: {ln!r}")
 
     def test_latest_archived_timestamps_scoped_to_selected_groups(self) -> None:
         from execution import whatsapp_neonize as wn

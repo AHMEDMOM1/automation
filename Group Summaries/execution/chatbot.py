@@ -808,9 +808,16 @@ def _answer_looks_invalid(text: str, question: str) -> bool:
 
 
 def _balance_md_v1_line(line: str) -> str:
-    """Keep Telegram Markdown v1 safe by converting **bold** -> *bold* and fixing stray _ outside URLs/code."""
-    # Convert double-asterisks to Telegram Markdown v1 single-asterisk bold
+    """Keep Markdown safe, clean corrupted mixed Arabic/Turkish tokens, and fix stray underscores."""
     out = re.sub(r"\*\*([^*]+?)\*\*", r"*\1*", line)
+    out = (
+        out.replace("غüz", "الخريف")
+        .replace("غ üz", "الخريف")
+        .replace("شوبası", "الشعبة")
+        .replace("شوب ası", "الشعبة")
+        .replace("هوقا", "الأستاذ")
+    )
+    out = re.sub(r"\bwhether\b", "ما إذا كان", out, flags=re.IGNORECASE)
     # Balance stray asterisks on the single line
     no_code = re.sub(r"`[^`]*`", "", out)
     if no_code.count("*") % 2 != 0:
@@ -904,33 +911,134 @@ def _format_latest_archive_note(latest_ts_by_group: dict[str, str]) -> str:
     return _format_ts_display(max(latest_ts_by_group.values()))
 
 
+def _infer_status_badge(
+    answer_text: str,
+    model_used: str,
+    used_fallback: bool,
+) -> str:
+    """Choose an accurate status pill inspired by the UI mockup (never fabricates facts)."""
+    if model_used == "greeting_fast_path":
+        return "🟢 المساعد جاهز"
+    if used_fallback or model_used == "archive_fallback":
+        return "🟡 عرض احتياطي من الأرشيف"
+    low = answer_text.lower()
+    if any(w in low for w in ("إجابة عامة", "معلومة عامة")):
+        return "📘 إجابة عامة"
+    if any(w in low for w in ("لم أجد معلومة مؤكدة", "لم أجد رسالة", "لا توجد أي رسالة")):
+        return "⚪ لا توجد مستجدات مؤكدة"
+    if any(w in low for w in ("تم إلغاء", "ملغى", "مؤجل", "تأجيل", "عطلة رسمية", "تمت مشاركة برنامج")):
+        return "🟠 تنبيه وتحديثات"
+    if any(w in low for w in ("لا توجد عطلة", "لا يوجد أي إعلان عن عطلة", "لا يوجد تعطيل")):
+        return "🟢 لا توجد عطلة رسمية"
+    return "🔵 إجابة الأرشيف"
+
+
+def _section_title_html(heading: str) -> str:
+    """Normalize a bold heading line into a crisp sectioned HTML header with emoji."""
+    clean = heading.strip().strip("*").strip()
+    if clean.startswith("أولاً"):
+        icon = "💬"
+    elif clean.startswith("ثانياً"):
+        icon = "🗂"
+    elif clean.startswith("ثالثاً"):
+        icon = "💡"
+    else:
+        icon = "📌"
+    return f"\u200F{icon} <b>{tg._escape_html(clean)}</b>"
+
+
 def format_chat_answer_for_telegram(
     answer_text: str,
     meta: dict[str, Any] | None = None,
 ) -> str:
-    """Format a chatbot answer in clean Arabic RTL lists with a compact scope footer."""
-    body = ensure_rtl_lines(_strip_reasoning(answer_text))
-    if not meta:
-        return body
+    """Format a chatbot answer into sleek RTL HTML cards inspired by Image 2's structured UI."""
+    body_rtl = ensure_rtl_lines(_strip_reasoning(answer_text))
 
-    scope = str(meta.get("scope") or "selected")
-    scope_lbl = "كل المجموعات المؤرشفة" if scope == "all" else "المجموعات المختارة"
-    latest_note = _format_latest_archive_note(meta.get("latest_ts_by_group") or {})
-    matched = int(meta.get("matched_count") or 0)
+    # Parse sections (bold titles `*أولاً: ...*`) and items cleanly
+    blocks: list[tuple[str | None, list[str]]] = []
+    cur_heading: str | None = None
+    cur_lines: list[str] = []
 
-    parts = [f"النطاق: {scope_lbl}"]
-    if matched > 0:
-        parts.append(f"مطابق: {matched}")
-    parts.append(f"آخر أرشفة: {latest_note}")
+    for raw_ln in body_rtl.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            if cur_lines and cur_lines[-1] != "":
+                cur_lines.append("")
+            continue
+        if _PURE_SEPARATOR_RE.match(s):
+            continue
+        stripped = s.lstrip("\u200f").strip()
+        if re.match(r"^\*[^*\n]{2,72}\*\s*:?$", stripped):
+            if cur_heading is not None or any(x for x in cur_lines):
+                blocks.append((cur_heading, cur_lines))
+            cur_heading = stripped
+            cur_lines = []
+            continue
+        cur_lines.append(stripped)
 
-    footer_lines = [
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        f"\u200Fℹ️ {'  •  '.join(parts)}",
-    ]
-    sync_warn = str(meta.get("sync_warning") or "").strip()
-    if sync_warn:
-        footer_lines.append(f"\u200F⚠️ {sync_warn}")
-    return f"{body}\n\n" + "\n".join(footer_lines)
+    if cur_heading is not None or any(x for x in cur_lines):
+        blocks.append((cur_heading, cur_lines))
+
+    out_sections: list[str] = []
+
+    # Top card: title + Arabic weekday/date + 3-metric status strip (Image 2 header)
+    if meta:
+        now_dt = datetime.now(settings.LOCAL_TZ)
+        date_str = tg._format_arabic_date_time(now_dt)
+        latest_ts = _format_latest_archive_note(meta.get("latest_ts_by_group") or {})
+        latest_time = latest_ts[-5:] if len(latest_ts) >= 5 and ":" in latest_ts else latest_ts
+        matched = int(meta.get("matched_count") or 0)
+        status_lbl = _infer_status_badge(
+            body_rtl,
+            str(meta.get("model_used") or ""),
+            bool(meta.get("used_fallback")),
+        )
+        hdr_box = tg._wrap_blockquote([
+            "\u200F🗓 <b>المساعد الذكي  •  ملخص الأرشيف والمتابعة</b>",
+            f"\u200F📅 {tg._escape_html(date_str)}",
+            f"\u200F{tg._escape_html(status_lbl)}  •  🕒 آخر أرشفة: {tg._escape_html(latest_time)}  •  🔎 المطابقة: {matched}",
+        ])
+        out_sections.append("\n".join(hdr_box))
+
+    for heading, lines_list in blocks:
+        rendered_items: list[str] = []
+        for item in lines_list:
+            if not item:
+                if rendered_items and rendered_items[-1] != "":
+                    rendered_items.append("")
+                continue
+            esc = tg._escape_html(item)
+            # Bold inline *phrases* safely inside HTML
+            esc = re.sub(r"\*([^*\n]+?)\*", r"<b>\1</b>", esc)
+            if item.startswith(("📌", "↳", "🗓")):
+                rendered_items.append(f"\u200F   <i>{esc}</i>")
+            else:
+                rendered_items.append(f"\u200F{esc}")
+
+        quoted = tg._wrap_blockquote(rendered_items)
+        if not quoted:
+            continue
+        if heading:
+            out_sections.append(f"{_section_title_html(heading)}\n" + "\n".join(quoted))
+        else:
+            out_sections.append("\n".join(quoted))
+
+    if meta:
+        scope = str(meta.get("scope") or "selected")
+        scope_lbl = "كل المجموعات المؤرشفة" if scope == "all" else "المجموعات المختارة"
+        latest_note = _format_latest_archive_note(meta.get("latest_ts_by_group") or {})
+        matched = int(meta.get("matched_count") or 0)
+        footer_parts = [f"النطاق: {scope_lbl}"]
+        if matched > 0:
+            footer_parts.append(f"مطابق: {matched}")
+        footer_parts.append(f"آخر أرشفة: {latest_note}")
+        footer_box_lines = [f"\u200Fℹ️ {tg._escape_html('  •  '.join(footer_parts))}"]
+        sync_warn = str(meta.get("sync_warning") or "").strip()
+        if sync_warn:
+            footer_box_lines.append(f"\u200F⚠️ {tg._escape_html(sync_warn)}")
+        out_sections.append("\n".join(tg._wrap_blockquote(footer_box_lines)))
+
+    return "\n\n".join(out_sections).strip()
 
 
 def _build_greeting_reply(
@@ -1036,12 +1144,13 @@ def _build_system_prompt(
         "قواعد الدقة والمنطق:\n"
         "1. لأي سؤال عن الدروس أو المختبرات أو الإلغاءات أو العطل أو الامتحانات أو الواجبات أو الملفات، اعتمد فقط على رسائل الأرشيف المرفقة ولا تخترع مواعيد أو قاعات.\n"
         "2. التزم بوسم عمر الرسالة مثل (أمس) أو (منذ 25 يوماً): يُمنع نسخ كلمة «اليوم» أو «غداً» من رسالة قديمة؛ حوّلها دائماً إلى تاريخها الفعلي (مثلاً رسالة بتاريخ 2026-12-24 تقول bugün تعني 2026-12-24 وليس تاريخ اليوم).\n"
-        "3. راجع إجابتك قبل إرسالها لتمنع أي تناقض بين النقاط (لا تنفِ وجود فحص في نقطة ثم تؤكده في نقطة أخرى).\n"
-        "4. إذا سأل المستخدم عن عطلة اليوم، أجب أولاً بوضوح هل أُعلنت عطلة رسمية لتاريخ اليوم أم لا.\n"
-        "5. ترجم المصطلحات التركية بدقة: hoca تعني الأستاذ أو المحاضر (يُمنع كتابة هوقا)، lab تعني المختبر، 2. Öğretim / İÖ تعني التعليم المسائي أو الثاني (وليست التعليم المفتوح)، iptal/yok/olmayacak مع درس أو مختبر تعني إلغاء أو عدم وجود درس.\n"
-        "6. إذا لم تجد معلومة مؤكدة داخل الأرشيف المرفق، اذكر ذلك بوضوح واقترح الضغط على زر «تحديث من واتساب وإعادة الإجابة».\n"
-        "7. للأسئلة العامة (دراسة، برمجة، شرح، ترجمة)، أجب بشكل مرتب بقائمة مرقمة وميّز بوضوح أنها إجابة عامة وليست من رسائل المجموعات.\n"
-        "8. يُمنع ذكر أرقام الهواتف أو إخراج أي تفكير داخلي مثل <think> أو مقدمات باللغة الإنجليزية."
+        "3. انتبه لسياق الرسائل المتجاورة ولا تعمّم: عبارة «Final haftası oluyor» جواباً عن عروض التدريب (staj) تعني أن العروض تقع في أسبوع الفاينال، ولا تعني أن اليوم هو يوم امتحانات ما لم يرد إعلان امتحان بتاريخ اليوم تحديداً.\n"
+        "4. راجع إجابتك قبل إرسالها لتمنع أي تناقض بين النقاط (لا تنفِ وجود فحص في نقطة ثم تؤكده في نقطة أخرى).\n"
+        "5. إذا سأل المستخدم عن عطلة اليوم، أجب أولاً بوضوح هل أُعلنت عطلة رسمية لتاريخ اليوم أم لا.\n"
+        "6. ترجم المصطلحات التركية بدقة بالعربية الخالصة دون خلط حروف عربية ولاتينية داخل نفس الكلمة (لا تكتب غüz أو شوبası): hoca ← الأستاذ، lab ← المختبر، Mikro/Mikroişlemci ← المعالجات الدقيقة (وليست ميكروفون)، Güz ← الفصل الأول (الخريف)، Şubesi ← الشعبة، 2. Öğretim / İÖ ← التعليم المسائي، iptal/yok/olmayacak مع درس أو مختبر ← إلغاء أو عدم وجود درس.\n"
+        "7. إذا لم تجد معلومة مؤكدة داخل الأرشيف المرفق، اذكر ذلك بوضوح واقترح الضغط على زر «تحديث من واتساب وإعادة الإجابة».\n"
+        "8. للأسئلة العامة (دراسة، برمجة، شرح، ترجمة)، أجب بشكل مرتب بقائمة مرقمة وميّز بوضوح أنها إجابة عامة وليست من رسائل المجموعات.\n"
+        "9. يُمنع ذكر أرقام الهواتف أو إخراج أي تفكير داخلي مثل <think> أو مقدمات باللغة الإنجليزية."
     )
 
 
@@ -1190,6 +1299,8 @@ def ask_chatbot(
             "groups_searched": retrieved["groups_searched"],
             "matched_count": 0,
             "latest_ts_by_group": retrieved["latest_ts_by_group"],
+            "model_used": "greeting_fast_path",
+            "used_fallback": False,
             "sync_status": sync_status,
             "sync_warning": sync_warning,
         }
@@ -1329,6 +1440,8 @@ def ask_chatbot(
         "groups_searched": retrieved["groups_searched"],
         "matched_count": retrieved["matched_count"],
         "latest_ts_by_group": retrieved["latest_ts_by_group"],
+        "model_used": used_model,
+        "used_fallback": used_fallback,
         "sync_status": sync_status,
         "sync_warning": sync_warning,
     }

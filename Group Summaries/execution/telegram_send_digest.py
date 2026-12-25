@@ -1,11 +1,13 @@
 """
 execution/telegram_send_digest.py
 
-Formats and sends per-group digest messages to a Telegram chat.
-Handles message chunking for Telegram's 4096-char limit and
+Formats and sends per-group digest messages to a Telegram chat using clean
+HTML card blocks (`<blockquote>`, `<b>`, RTL U+200F marks) and numbered lists.
+Handles HTML-safe message chunking for Telegram's 4096-char limit and
 retries with exponential backoff on transient failures.
 """
 
+import html
 import logging
 import re
 import time
@@ -35,13 +37,27 @@ _PHONE_CANDIDATE_RE = re.compile(r"\+?\d[\d\s\-\(\)]{7,}\d")
 _CALENDAR_DATE_RE = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})(?:[\sT]\d{1,2})?$"
 )
+_ARABIC_WEEKDAYS = (
+    "الإثنين",
+    "الثلاثاء",
+    "الأربعاء",
+    "الخميس",
+    "الجمعة",
+    "السبت",
+    "الأحد",
+)
+
+
+def _format_arabic_date_time(dt: datetime) -> str:
+    """Format a datetime as 'الجمعة، YYYY-MM-DD  •  HH:MM' for clean RTL headers."""
+    day_name = _ARABIC_WEEKDAYS[dt.weekday()]
+    return f"{day_name}، {dt.strftime('%Y-%m-%d')}  •  {dt.strftime('%H:%M')}"
 
 
 def _is_phone_number_match(raw: str, full_text: str = "", end_pos: int = -1) -> bool:
     """Return True if candidate looks like a real phone number rather than a calendar date/timestamp."""
     s = raw.strip()
     if _CALENDAR_DATE_RE.match(s):
-        # Protect YYYY-MM-DD, DD-MM-YYYY, and YYYY-MM-DD HH(:MM) timestamps
         if re.match(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$", s):
             return False
         if end_pos >= 0 and full_text[end_pos : end_pos + 3] and re.match(r"^:\d{2}", full_text[end_pos : end_pos + 3]):
@@ -77,6 +93,17 @@ def _scrub_phone_numbers(text: str) -> str:
     return scrubbed
 
 
+def _escape_html(text: str) -> str:
+    """Escape text for Telegram HTML parse_mode without encoding quotes needlessly."""
+    return html.escape(str(text or ""), quote=False)
+
+
+def _strip_html_tags(text: str) -> str:
+    """Convert Telegram HTML formatting cleanly to plain text for fallback/inspection."""
+    plain = re.sub(r"</?(?:blockquote|b|strong|i|em|u|s|code|pre|a(?:\s+[^>]*)?)>", "", str(text or ""))
+    return html.unescape(plain)
+
+
 # ── Public API ────────────────────────────────────────────────────────
 
 
@@ -85,26 +112,9 @@ def send_digest(
     digests: list[dict[str, Any]],
     meta: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """
-    Send digest messages to a Telegram chat.
-
-    Parameters
-    ----------
-    telegram_chat_id : str
-        Target Telegram chat.
-    digests : list[dict]
-        Per-group digest objects from summarize_groups.summarize().
-    meta : dict | None
-        Optional digest metadata (e.g., message_limit, max_tasks, time_window).
-
-    Returns
-    -------
-    list[dict]
-        [{group_id, message_ids: [...], status: "sent"|"failed"}]
-    """
+    """Send HTML card digest messages to a Telegram chat."""
     results: list[dict[str, Any]] = []
 
-    # Header message
     header = _format_header(digests, meta=meta)
     _send_message(telegram_chat_id, header)
 
@@ -159,7 +169,7 @@ def _single_line(text: str) -> str:
 
 
 def _clean_md_text(text: str) -> str:
-    """Strip stray asterisks and balance underscores outside URLs for Telegram Markdown v1."""
+    """Normalize plain text (scrub phones, collapse stray markdown bold/newlines) for HTML cards."""
     cleaned = _single_line(_scrub_phone_numbers(text)).replace("*", "")
     if not cleaned:
         return ""
@@ -173,8 +183,45 @@ def _clean_md_text(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def _pick_topic_icon(topic: str) -> str:
+    """Pick a subtle semantic icon for Arabic topic headers."""
+    low = topic.lower()
+    if any(w in low for w in ("إلغاء", "الغاء", "تأجيل", "تاجيل", "مختبر", "غياب")):
+        return "🚫"
+    if any(w in low for w in ("عطل", "إجازة", "اجازة", "دوام")):
+        return "🏖️"
+    if any(w in low for w in ("امتحان", "اختبار", "علام", "نتائ", "مذاكر", "أسئلة", "اسئلة")):
+        return "📝"
+    if any(w in low for w in ("ملف", "سلايد", "مواد", "مادة", "رابط", "شرائح", "مقرر")):
+        return "📎"
+    if any(w in low for w in ("واجب", "مشروع", "تسليم", "تدريب", "تخرج", "عرض")):
+        return "💻"
+    if any(w in low for w in ("أستاذ", "استاذ", "دكتور", "محاضر", "معيد")):
+        return "👨‍🏫"
+    if any(w in low for w in ("حضور", "كود", "توقيع", "قاعة")):
+        return "✅"
+    if any(w in low for w in ("استفسار", "رد", "سؤال", "مناقش")):
+        return "💬"
+    return "🔹"
+
+
+def _wrap_blockquote(lines: list[str]) -> list[str]:
+    """Wrap a non-empty list of RTL lines cleanly inside a Telegram HTML <blockquote> box."""
+    trimmed = list(lines)
+    while trimmed and trimmed[0] == "":
+        trimmed.pop(0)
+    while trimmed and trimmed[-1] == "":
+        trimmed.pop()
+    if not trimmed:
+        return []
+    out = list(trimmed)
+    out[0] = f"<blockquote>{out[0]}"
+    out[-1] = f"{out[-1]}</blockquote>"
+    return out
+
+
 def _format_bullet_lines(raw_bullet: str, index: int | None = None) -> list[str]:
-    """Render titled Arabic bullets as a bold numbered item + indented body for clean scannability."""
+    """Render titled Arabic bullets as a numbered bold HTML headline + indented body."""
     cleaned = _clean_md_text(str(raw_bullet))
     if not cleaned:
         return []
@@ -190,28 +237,28 @@ def _format_bullet_lines(raw_bullet: str, index: int | None = None) -> list[str]
             and not topic.lower().startswith(("http", "https"))
             and len(rest) >= 8
         ):
+            icon = _pick_topic_icon(topic)
             return [
-                f"\u200F{prefix} *{topic}:*",
-                f"\u200F   {rest}",
+                f"\u200F{prefix} {icon} <b>{_escape_html(topic)}:</b>",
+                f"\u200F   {_escape_html(rest)}",
             ]
-    return [f"\u200F{prefix} {cleaned}"]
+    return [f"\u200F{prefix} {_escape_html(cleaned)}"]
 
 
 def _format_header(
     digests: list[dict[str, Any]],
     meta: dict[str, Any] | None = None,
 ) -> str:
-    """Create the Arabic RTL header message with clean local timestamp."""
+    """Create the framed Arabic RTL summary header card."""
     groups_count = len(digests)
     total_msgs = sum(d["stats"]["relevant_msgs"] for d in digests)
 
     now = datetime.now(LOCAL_TZ)
-    ts = now.strftime("%Y-%m-%d | %H:%M")
+    ts = _format_arabic_date_time(now)
 
-    lines = [
-        "\u200F📋 *ملخص مجموعات جامعة الفرات*",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        f"\u200F📅 {ts}",
+    box_lines = [
+        "\u200F📋 <b>ملخص مجموعات جامعة الفرات</b>",
+        f"\u200F📅 {_escape_html(ts)}",
         f"\u200F👥 المجموعات: {groups_count}  •  💬 الرسائل المطابقة: {total_msgs}",
     ]
     if meta:
@@ -229,31 +276,33 @@ def _format_header(
         if meta.get("message_types"):
             parts.append(f"النوع: {format_message_types_label(meta['message_types'], short=True)}")
         if parts:
-            lines.append(f"\u200F⚙️ {'  •  '.join(parts)}")
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-    return "\n".join(lines)
+            box_lines.append(f"\u200F⚙️ {_escape_html('  •  '.join(parts))}")
+    return "\n".join(_wrap_blockquote(box_lines))
 
 
 def _format_digest(digest: dict[str, Any]) -> str:
-    """Format a single group digest in breathable Arabic RTL card layout."""
+    """Format a single group digest as framed RTL HTML cards inspired by the dashboard mockup."""
     lines: list[str] = []
     stats = digest.get("stats", {})
     rel = stats.get("relevant_msgs", 0)
     senders = stats.get("senders", 0)
 
-    lines.append(f"\u200F📌 *{_clean_md_text(digest['group_name'])}*")
+    lines.append(f"\u200F📌 <b>{_escape_html(_clean_md_text(digest['group_name']))}</b>")
+
+    meta_lines: list[str] = []
     if "total_in_window" in stats:
         total_in_win = stats["total_in_window"]
         msg_limit = stats.get("message_limit")
         limit_suffix = f" / {msg_limit}" if msg_limit else ""
-        lines.append(
+        meta_lines.append(
             f"\u200F📊 رسائل الفترة: {total_in_win}  •  "
-            f"الأهم المختارة: {rel}{limit_suffix}  •  المرسلون: {senders}"
+            f"⭐ الأهم المختارة: {rel}{limit_suffix}  •  👥 المرسلون: {senders}"
         )
     else:
-        lines.append(
-            f"\u200F📊 الرسائل: {rel}  •  المرسلون: {senders}"
+        meta_lines.append(
+            f"\u200F📊 الرسائل: {rel}  •  👥 المرسلون: {senders}"
         )
+
     cat_counts = stats.get("category_counts")
     if isinstance(cat_counts, dict) and cat_counts:
         top_cats = [
@@ -262,26 +311,28 @@ def _format_digest(digest: dict[str, Any]) -> str:
             if k in MESSAGE_TYPE_DEFS and int(v) > 0
         ]
         if top_cats:
-            lines.append(f"\u200F🏷 أبرز الفئات: {'  •  '.join(top_cats)}")
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-    lines.append("")
+            meta_lines.append(f"\u200F🏷 أبرز الفئات: {_escape_html('  •  '.join(top_cats))}")
+    lines.extend(_wrap_blockquote(meta_lines))
 
-    # Summary (numbered list layout)
+    # Summary card
     if digest.get("summary_bullets"):
-        lines.append("\u200F📝 *الملخص:*")
-        lines.append("")
+        summary_box: list[str] = []
         b_idx = 0
         for bullet in digest["summary_bullets"]:
             bullet_lines = _format_bullet_lines(str(bullet), index=b_idx + 1)
             if bullet_lines:
+                if b_idx > 0:
+                    summary_box.append("")
                 b_idx += 1
-                lines.extend(bullet_lines)
-                lines.append("")
+                summary_box.extend(bullet_lines)
+        if summary_box:
+            lines.append("")
+            lines.append("\u200F📝 <b>الملخص:</b>")
+            lines.extend(_wrap_blockquote(summary_box))
 
-    # Announcements (numbered list; date on its own dedicated RTL line to avoid BiDi scrambling)
+    # Announcements card
     if digest.get("announcements"):
-        lines.append("\u200F📢 *الإعلانات والمواعيد:*")
-        lines.append("")
+        ann_box: list[str] = []
         a_idx = 0
         for ann in digest["announcements"]:
             date_val = _clean_md_text(str(ann.get("date") or ""))
@@ -289,52 +340,119 @@ def _format_digest(digest: dict[str, Any]) -> str:
             details = _clean_md_text(str(ann.get("details", "")))
             if not title and not details:
                 continue
+            if a_idx > 0:
+                ann_box.append("")
             a_idx += 1
-            lines.append(f"\u200F{a_idx}. *{title or 'تنويه مهم'}*")
+            ann_box.append(f"\u200F{a_idx}. 🔔 <b>{_escape_html(title or 'تنويه مهم')}</b>")
             if date_val:
-                lines.append(f"\u200F   🗓 الموعد: {date_val}")
+                ann_box.append(f"\u200F   🗓 الموعد: {_escape_html(date_val)}")
             if details:
-                lines.append(f"\u200F   ↳ {details}")
+                ann_box.append(f"\u200F   ↳ {_escape_html(details)}")
+        if ann_box:
             lines.append("")
+            lines.append("\u200F📢 <b>الإعلانات والمواعيد:</b>")
+            lines.extend(_wrap_blockquote(ann_box))
 
-    # Action items (numbered list)
+    # Action items card
     if digest.get("action_items"):
-        lines.append("\u200F⚡ *المطلوب منك:*")
-        lines.append("")
+        act_box: list[str] = []
         t_idx = 0
         for item in digest["action_items"]:
             cleaned_item = _clean_md_text(str(item))
             if cleaned_item:
                 t_idx += 1
-                lines.append(f"\u200F{t_idx}. ✅ {cleaned_item}")
-        lines.append("")
+                act_box.append(f"\u200F{t_idx}. ✅ {_escape_html(cleaned_item)}")
+        if act_box:
+            lines.append("")
+            lines.append("\u200F⚡ <b>المطلوب منك:</b>")
+            lines.extend(_wrap_blockquote(act_box))
 
+    lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
 
 
-# ── Sending ───────────────────────────────────────────────────────────
+# ── Sending & HTML-Safe Chunking ──────────────────────────────────────
 
 
 def _chunk_text(text: str, max_len: int) -> list[str]:
-    """Split text into chunks within Telegram's limit, preferring paragraph/list boundaries."""
+    """Split text into chunks within `max_len`, preserving HTML <blockquote> balance when present."""
     if len(text) <= max_len:
         return [text]
 
-    chunks: list[str] = []
-    while text:
-        if len(text) <= max_len:
-            chunks.append(text)
-            break
-        # Prefer splitting between sections/list items (blank line) before mid-item line break
-        split_at = text.rfind("\n\n", int(max_len * 0.35), max_len)
-        if split_at == -1:
-            split_at = text.rfind("\n", 0, max_len)
-        if split_at == -1:
-            split_at = max_len
-        chunks.append(text[:split_at].rstrip("\n"))
-        text = text[split_at:].lstrip("\n")
-    return chunks
+    if "<blockquote>" not in text and "</blockquote>" not in text:
+        chunks: list[str] = []
+        rem = text
+        while rem:
+            if len(rem) <= max_len:
+                chunks.append(rem)
+                break
+            split_at = rem.rfind("\n\n", int(max_len * 0.35), max_len)
+            if split_at == -1:
+                split_at = rem.rfind("\n", 0, max_len)
+            if split_at == -1:
+                split_at = max_len
+            chunks.append(rem[:split_at].rstrip("\n"))
+            rem = rem[split_at:].lstrip("\n")
+        return chunks
+
+    # HTML blockquote-aware line packer
+    margin = 16  # room for closing </blockquote> if split mid-block
+    safe_limit = max(64, max_len - margin)
+    chunks = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    in_quote = False
+
+    for raw_line in text.splitlines():
+        line = raw_line
+        # Split an anomalously huge single line safely outside tags
+        while len(line) > safe_limit:
+            piece = line[:safe_limit]
+            # Avoid cutting inside an HTML entity like &amp; or tag <...>
+            if "<" in piece and ">" not in piece.rsplit("<", 1)[-1]:
+                cut = piece.rfind("<")
+                if cut > 0:
+                    piece = line[:cut]
+            cur_lines.append(piece)
+            if in_quote and "</blockquote>" not in piece:
+                cur_lines[-1] += "</blockquote>"
+            chunks.append("\n".join(cur_lines).strip("\n"))
+            cur_lines = []
+            cur_len = 0
+            line = line[len(piece) :].lstrip("\n")
+            if in_quote and line and not line.startswith("<blockquote>"):
+                trimmed_part = line.lstrip("\u200f")
+                line = f"<blockquote>\u200F{trimmed_part}"
+
+        add_len = len(line) + (1 if cur_lines else 0)
+        if cur_lines and cur_len + add_len > safe_limit:
+            if in_quote:
+                cur_lines[-1] = cur_lines[-1].rstrip() + "</blockquote>"
+            chunks.append("\n".join(cur_lines).strip("\n"))
+            cur_lines = []
+            cur_len = 0
+            if in_quote and line and not line.lstrip().startswith("<blockquote>"):
+                stripped_ln = line.lstrip("\u200f")
+                line = f"<blockquote>\u200F{stripped_ln}" if stripped_ln else "<blockquote>\u200F"
+
+        if not cur_lines and line == "":
+            continue
+        cur_lines.append(line)
+        cur_len += len(line) + (1 if len(cur_lines) > 1 else 0)
+
+        # Track whether <blockquote> remains open after this line
+        opens = line.count("<blockquote>")
+        closes = line.count("</blockquote>")
+        if opens > closes:
+            in_quote = True
+        elif closes > opens:
+            in_quote = False
+
+    if cur_lines:
+        chunks.append("\n".join(cur_lines).strip("\n"))
+
+    return [c for c in chunks if c.strip()]
 
 
 def _send_message(
@@ -344,13 +462,12 @@ def _send_message(
 ) -> int | None:
     """
     Send a single Telegram message with retries and exponential backoff.
-
-    Returns the message_id on success, None on failure.
+    Uses HTML parse_mode and falls back cleanly to unescaped plain text if rejected.
     """
     payload: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
-        "parse_mode": "Markdown",
+        "parse_mode": "HTML",
     }
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
@@ -366,13 +483,14 @@ def _send_message(
                 time.sleep(retry_after)
                 continue
 
-            # Fallback to plain text if Telegram rejects Markdown formatting
+            # Fallback to stripped plain text if Telegram rejects HTML entities
             if resp.status_code == 400 and "parse_mode" in payload:
                 logger.warning(
-                    "Telegram rejected Markdown formatting (%s) — falling back to plain text",
+                    "Telegram rejected HTML formatting (%s) — falling back to plain text",
                     resp.text,
                 )
                 payload.pop("parse_mode", None)
+                payload["text"] = _strip_html_tags(str(payload["text"]))
                 continue
 
             resp.raise_for_status()

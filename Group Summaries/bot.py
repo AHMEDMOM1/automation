@@ -66,7 +66,10 @@ from execution.chatbot import (
 from execution.telegram_send_digest import (
     MAX_MESSAGE_LENGTH,
     _chunk_text,
+    _escape_html,
     _scrub_phone_numbers,
+    _strip_html_tags,
+    _wrap_blockquote,
     send_photo,
 )
 from execution.user_prefs import (
@@ -204,34 +207,36 @@ def _format_chat_scope_label(scope: str, short: bool = False) -> str:
 
 
 def _render_chat_welcome_text(chat_id: str) -> str:
-    """Build the clean list-based Arabic RTL welcome card for interactive chatbot mode."""
+    """Build the sleek HTML card welcome layout for interactive chatbot mode."""
     prefs = get_user_prefs(chat_id)
     scope_lbl = _format_chat_scope_label(prefs.get("chat_scope", "selected"))
     selected_count = len(prefs["selected_groups"])
     total_count = len(WHATSAPP_GROUP_NAMES)
-    return "\n".join([
-        "\u200F💬 *وضع المساعد الذكي (Chatbot)*",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-        "\u200F*أولاً: إعدادات الجلسة الحالية*",
-        f"\u200F1. نطاق البحث: {scope_lbl} ({selected_count} / {total_count}).",
-        "\u200F2. يجيب من أرشيف واتساب مع ذكر المجموعة والمرسل والوقت.",
-        "\u200F3. يدعم أيضاً أسئلة الدراسة والبرمجة والترجمة العامة.",
-        "",
-        "\u200F*ثانياً: أمثلة للأسئلة*",
+    header_card = "\n".join(_wrap_blockquote([
+        "\u200F💬 <b>وضع المساعد الذكي (Chatbot)</b>",
+        f"\u200F📂 النطاق: {_escape_html(scope_lbl)} ({selected_count} / {total_count})  •  🟢 متاح",
+    ]))
+    sec1_card = "\n".join(_wrap_blockquote([
+        "\u200F1. يجيب من أرشيف واتساب مع ذكر المجموعة والمرسل والوقت.",
+        "\u200F2. يدعم أيضاً أسئلة الدراسة والبرمجة والترجمة العامة.",
+    ]))
+    sec2_card = "\n".join(_wrap_blockquote([
         "\u200F1. هل يوجد إلغاء أو تأجيل درس أو مختبر؟",
         "\u200F2. ما هي آخر الواجبات والمواعيد والملفات؟",
-        "\u200F3. شو أهم شي صار آخر فترة في المجموعة؟",
-        "",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "\u200Fأرسل سؤالك الآن مباشرة، أو اكتب *خروج* للعودة إلى لوحة التلخيص:",
+        "\u200F3. في برنامج امتحانات نهائية أو فحص مشاريع تخرج؟",
+    ]))
+    return "\n\n".join([
+        header_card,
+        "\u200F⚡ <b>أولاً: المزايا</b>\n" + sec1_card,
+        "\u200F💡 <b>ثانياً: أمثلة للأسئلة</b>\n" + sec2_card,
+        "\u200Fأرسل سؤالك الآن مباشرة، أو اكتب <b>خروج</b> للعودة إلى لوحة التلخيص:",
     ])
 
 
 def _build_chat_keyboard(
     chat_id: str, include_refresh: bool = False
 ) -> InlineKeyboardMarkup:
-    """Compact inline controls for chatbot mode."""
+    """Compact inline button grid matching the proposed dark-card mockup."""
     prefs = get_user_prefs(chat_id)
     scope_short = _format_chat_scope_label(prefs.get("chat_scope", "selected"), short=True)
     rows: list[list[InlineKeyboardButton]] = []
@@ -498,7 +503,8 @@ async def _safe_edit(
             or parse_mode is not None
         ):
             logger.warning("Falling back to reply_text after edit failure: %s", msg)
-            await query.message.reply_text(text, reply_markup=reply_markup)
+            plain = _strip_html_tags(text) if parse_mode == "HTML" else text
+            await query.message.reply_text(plain, reply_markup=reply_markup)
             return
         raise
 
@@ -657,15 +663,17 @@ async def _send_chunked_reply(
     message: Any,
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str = "HTML",
 ) -> None:
-    """Send long Arabic text safely split under Telegram's 4096-char limit."""
+    """Send long Arabic text safely split under Telegram's 4096-char limit with clean fallback."""
     chunks = _chunk_text(text, MAX_MESSAGE_LENGTH)
     for idx, chunk in enumerate(chunks):
         kb = reply_markup if idx == len(chunks) - 1 else None
         try:
-            await message.reply_text(chunk, reply_markup=kb, parse_mode="Markdown")
+            await message.reply_text(chunk, reply_markup=kb, parse_mode=parse_mode)
         except BadRequest:
-            await message.reply_text(chunk, reply_markup=kb)
+            plain = _strip_html_tags(chunk) if parse_mode == "HTML" else chunk
+            await message.reply_text(plain, reply_markup=kb)
 
 
 async def _run_chat_question(
@@ -792,9 +800,9 @@ async def chat_handler(
     text = _render_chat_welcome_text(chat_id)
     kb = _build_chat_keyboard(chat_id)
     try:
-        await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
     except BadRequest:
-        await update.message.reply_text(text, reply_markup=kb)
+        await update.message.reply_text(_strip_html_tags(text), reply_markup=kb)
 
 
 async def types_handler(
@@ -919,6 +927,7 @@ async def callback_handler(
             query,
             _render_chat_welcome_text(chat_id),
             reply_markup=_build_chat_keyboard(chat_id),
+            parse_mode="HTML",
         )
         return
 
@@ -933,6 +942,7 @@ async def callback_handler(
                 query,
                 _render_chat_welcome_text(chat_id),
                 reply_markup=_build_chat_keyboard(chat_id),
+                parse_mode="HTML",
             )
         else:
             try:
@@ -942,8 +952,8 @@ async def callback_handler(
             except BadRequest:
                 pass
             await query.message.reply_text(
-                f"\u200F📂 تم تبديل نطاق البحث إلى: *{scope_desc}*.",
-                parse_mode="Markdown",
+                f"\u200F📂 تم تبديل نطاق البحث إلى: <b>{_escape_html(scope_desc)}</b>.",
+                parse_mode="HTML",
             )
         return
 
@@ -1065,6 +1075,7 @@ async def callback_handler(
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 رجوع للوحة التلخيص", callback_data="back_main")]
             ]),
+            parse_mode="HTML" if text else None,
         )
         return
 
@@ -1325,35 +1336,40 @@ async def status_handler(
     )
 
     prefs = get_user_prefs(chat_id)
-    lines = [
-        "\u200F📊 *حالة البوت والخدمات*",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-        "\u200F*أولاً: حالة الخدمات*",
-        f"\u200F1. خادم FreeLLMAPI: {llm_status}",
-        f"\u200F2. محرّك واتساب: {backend_label}",
-        f"\u200F3. جلسة واتساب: {wa_profile_status}",
-        f"\u200F4. الجدولة اليومية: {auto_status}",
-        "",
-        "\u200F*ثانياً: إعداداتك الحالية*",
+    sec1_box = "\n".join(_wrap_blockquote([
+        f"\u200F1. خادم FreeLLMAPI: {_escape_html(llm_status)}",
+        f"\u200F2. محرّك واتساب: {_escape_html(backend_label)}",
+        f"\u200F3. جلسة واتساب: {_escape_html(wa_profile_status)}",
+        f"\u200F4. الجدولة اليومية: {_escape_html(auto_status)}",
+    ]))
+    sec2_box = "\n".join(_wrap_blockquote([
         f"\u200F1. المجموعات المراقبة: {len(WHATSAPP_GROUP_NAMES)}",
         f"\u200F2. حد الرسائل لكل مجموعة: أهم {prefs['message_limit']} رسالة",
-        f"\u200F3. حد النقاط والمهام: {_format_tasks_label(prefs['max_tasks'])}",
-        f"\u200F4. نوع الرسائل: {format_message_types_label(prefs['message_types'])}",
-        f"\u200F5. نطاق المساعد الذكي: {_format_chat_scope_label(prefs.get('chat_scope', 'selected'))}",
+        f"\u200F3. حد النقاط والمهام: {_escape_html(_format_tasks_label(prefs['max_tasks']))}",
+        f"\u200F4. نوع الرسائل: {_escape_html(format_message_types_label(prefs['message_types']))}",
+        f"\u200F5. نطاق المساعد الذكي: {_escape_html(_format_chat_scope_label(prefs.get('chat_scope', 'selected')))}",
+    ]))
+    sections = [
+        "\u200F📊 <b>حالة البوت والخدمات</b>",
+        "\u200F⚙️ <b>أولاً: حالة الخدمات</b>\n" + sec1_box,
+        "\u200F🎛 <b>ثانياً: إعداداتك الحالية</b>\n" + sec2_box,
     ]
     if state_lines:
-        lines.append("")
-        lines.append("\u200F*ثالثاً: آخر تحديث للمجموعات*")
+        sec3_items = []
         for idx, sl in enumerate(state_lines, 1):
-            clean_sl = sl.lstrip("\u200f• ").strip()
-            lines.append(f"\u200F{idx}. {clean_sl}")
+            clean_sl = _escape_html(sl.lstrip("\u200f• ").strip())
+            sec3_items.append(f"\u200F{idx}. {clean_sl}")
+        sections.append("\u200F🕒 <b>ثالثاً: آخر تحديث للمجموعات</b>\n" + "\n".join(_wrap_blockquote(sec3_items)))
 
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    status_html = "\n\n".join(sections)
+    try:
+        await update.message.reply_text(status_html, parse_mode="HTML")
+    except BadRequest:
+        await update.message.reply_text(_strip_html_tags(status_html))
 
 
 def _format_last_digest_text() -> tuple[str | None, str]:
-    """Return (formatted_markdown, fallback_notice) from latest digest JSON in numbered lists."""
+    """Return (formatted_html, fallback_notice) from latest digest JSON in framed RTL numbered lists."""
     digests_dir = DIGEST_ARTIFACTS_DIR
     files = (
         sorted(digests_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1372,19 +1388,18 @@ def _format_last_digest_text() -> tuple[str | None, str]:
     if not digests:
         return None, "ℹ️ آخر تشغيل مسجّل لم يحتوِ على ملخصات."
 
-    lines = [
-        "\u200F🗂 *آخر ملخص محفوظ*",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-    ]
+    sections = ["\u200F🗂 <b>آخر ملخص محفوظ</b>"]
     for d in digests:
-        gname = _scrub_phone_numbers(d.get("group_name", ""))
-        lines.append(f"\u200F📌 *{gname}*")
-        for idx, b in enumerate((d.get("summary_bullets") or [])[:5], 1):
-            lines.append(f"\u200F{idx}. {_scrub_phone_numbers(str(b))}")
-        lines.append("")
+        gname = _escape_html(_scrub_phone_numbers(d.get("group_name", "")))
+        bullets = [
+            f"\u200F{idx}. {_escape_html(_scrub_phone_numbers(str(b)))}"
+            for idx, b in enumerate((d.get("summary_bullets") or [])[:5], 1)
+            if str(b).strip()
+        ]
+        card = "\n".join(_wrap_blockquote(bullets)) if bullets else "\u200F(لا توجد نقاط ملخصة)"
+        sections.append(f"\u200F📌 <b>{gname}</b>\n{card}")
 
-    return "\n".join(lines).strip(), ""
+    return "\n\n".join(sections).strip(), ""
 
 
 async def last_handler(

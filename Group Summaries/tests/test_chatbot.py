@@ -280,9 +280,17 @@ class ChatbotLLMAndFormattingTests(unittest.TestCase):
         self.assertNotIn("+90 538 111 22 33", out["formatted_text"])
         self.assertIn("[redacted]", out["formatted_text"])
         self.assertIn("2026-12-28", out["formatted_text"])
-        # Every non-empty non-separator line starts with U+200F
+        # Every non-empty non-separator line starts with U+200F (or <blockquote>\u200F)
+        self.assertEqual(
+            out["formatted_text"].count("<blockquote>"),
+            out["formatted_text"].count("</blockquote>"),
+        )
+        self.assertIn("<blockquote>", out["formatted_text"])
+        self.assertIn("<b>", out["formatted_text"])
         for ln in out["formatted_text"].splitlines():
             s = ln.strip()
+            if s.startswith("<blockquote>"):
+                s = s[len("<blockquote>"):].strip()
             if s and not cb._PURE_SEPARATOR_RE.match(s):
                 self.assertTrue(s.startswith("\u200F"), f"Missing RLM on line: {s!r}")
 
@@ -566,6 +574,65 @@ class ChatbotBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mocked_fetch.assert_not_called()
         self.assertEqual(st, "skipped")
         self.assertIn("لم تختر أي مجموعة", warn)
+
+        # 8. Summarize guards: prompt omits MSG#, validator rejects MSG# refs & CJK leaks, sanitizer translates English labels & drops negative filler
+        sample_grp = {
+            "group_id": "g1",
+            "group_name": "FÜ <Test & Safe>",
+            "dominant_language": "tr",
+            "relevant_count": 2,
+            "unique_senders": 2,
+            "messages": [
+                {"timestamp": "2026-12-25T10:00:00+03:00", "sender": "Ali", "text": "VTYS lab yok"},
+                {"timestamp": "2026-12-25T10:05:00+03:00", "sender": "Veli", "text": "Final programi pdf"},
+            ],
+        }
+        p_txt = sg._build_prompt(sample_grp, semantic_filter=True, message_types=["cancellations"])
+        self.assertNotIn("MSG#", p_txt)
+        self.assertTrue(sg._result_looks_invalid({
+            "summary_bullets": ["حضور الأستاذ: تم الإبلاغ عن حضور الأستاذ فيMSG#1، MSG#12"],
+            "announcements": [],
+            "action_items": [],
+        }))
+        self.assertTrue(sg._result_looks_invalid({
+            "summary_bullets": ["نظري VTYS: انتهى理论 اليوم"],
+            "announcements": [],
+            "action_items": [],
+        }))
+        self.assertTrue(sg._result_looks_invalid({
+            "summary_bullets": ["العطل: لم يتم ذكر أي عطل"],
+            "announcements": [],
+            "action_items": [],
+        }))
+        sanitized = sg._sanitize_llm_result({
+            "summary_bullets": [
+                "Material: تم رفع ملف الامتحانات وتداول موادlaboratory مع سؤال whether الأستاذ حاضر.",
+                "Break/Holiday: لم يتم ذكر أي عطل",
+            ],
+            "announcements": [],
+            "action_items": [],
+        })
+        self.assertEqual(len(sanitized["summary_bullets"]), 1)
+        self.assertTrue(sanitized["summary_bullets"][0].startswith("المواد والملفات:"))
+        self.assertIn("المختبر", sanitized["summary_bullets"][0])
+        self.assertNotIn("whether", sanitized["summary_bullets"][0].lower())
+        self.assertIn("ما إذا كان", sanitized["summary_bullets"][0])
+
+        # 9. Chatbot HTML escaping & blockquote chunking preserve valid HTML tags
+        card = cb.format_chat_answer_for_telegram(
+            "*أولاً: الإجابة المباشرة*\n1. الملف <os-lab.html> & جدول الامتحان.\n   📌 Yazılım <İÖ> | Ali & Veli | 2026-12-25 14:00",
+            meta={
+                "scope": "selected",
+                "matched_count": 2,
+                "latest_ts_by_group": {"G": "2026-12-25T14:00:00+03:00"},
+                "model_used": "m1",
+                "used_fallback": False,
+            },
+        )
+        self.assertIn("&lt;os-lab.html&gt;", card)
+        self.assertIn("&amp;", card)
+        self.assertIn("<blockquote>", card)
+        self.assertEqual(card.count("<blockquote>"), card.count("</blockquote>"))
 
 
 if __name__ == "__main__":
