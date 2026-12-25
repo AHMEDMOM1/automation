@@ -32,17 +32,17 @@ RETRY_BACKOFF_BASE = 2
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 RETRYABLE_MODEL_STATUS_CODES = {400, 404, 413, 429, 500, 502, 503, 504}
 DEFAULT_MODEL_FALLBACK_CHAIN: tuple[str, ...] = (
-    "nemotron-3-ultra-550b",
-    "qwen2.5-vl-72b",
-    "mistral-small-3.2-24b",
-    "free-router",
     "nemotron-3.5-super-vl",
-    "kilo-auto",
-    "llama-3.3-70b",
+    "mistral-small-3.2-24b",
     "nemotron-3.5-lightning",
+    "qwen2.5-vl-72b",
+    "llama-3.3-70b",
     "qwen3.6-27b",
     "qwen3.5-397b",
     "gpt-oss-120b",
+    "kilo-auto",
+    "free-router",
+    "nemotron-3-ultra-550b-a55b",
     "auto",
 )
 REQUEST_TIMEOUT_SECONDS = 105
@@ -60,10 +60,15 @@ def _record_model_cooldown(model: str, status_code: int, body: str) -> None:
     """Cache temporary per-model cooldowns so subsequent requests skip exhausted upstream routes."""
     low = (body or "").lower()
     now = time.monotonic()
-    if status_code == 429 and any(
-        tok in low for tok in ("cooldown", "exhausted", "too many requests")
+    if status_code == 404 and any(
+        tok in low for tok in ("not found", "removed", "stale", "unknown model")
     ):
-        ttl = 300.0
+        # Skip dead/removed upstream catalog entries for 30 minutes
+        _MODEL_COOLDOWN_UNTIL[model] = now + 1800.0
+    elif status_code == 429 and any(
+        tok in low for tok in ("cooldown", "exhausted", "too many requests", "paused")
+    ):
+        ttl = 180.0
         match = _RESET_HINT_RE.search(body or "")
         if match:
             val = int(match.group(1))
@@ -71,8 +76,10 @@ def _record_model_cooldown(model: str, status_code: int, body: str) -> None:
             mult = {"s": 1, "m": 60, "h": 3600}[unit]
             ttl = float(max(60, min(val * mult, 1800)))
         _MODEL_COOLDOWN_UNTIL[model] = now + ttl
-    elif status_code in (502, 503, 504) and "upstream" in low:
-        _MODEL_COOLDOWN_UNTIL[model] = now + 60.0
+    elif status_code in (502, 503, 504) and any(
+        tok in low for tok in ("upstream", "empty_completion", "model_not_found")
+    ):
+        _MODEL_COOLDOWN_UNTIL[model] = now + 120.0
 
 
 def _filter_cooled_models(chain: list[str]) -> list[str]:
@@ -246,7 +253,7 @@ def _build_prompt(
 
     clarity_rules = (
         "- اكتب بعربية فصحى سلسة ومباشرة دون ركاكة أو عبارات مبهمة (لا تكتب اقتراح سياقي).\n"
-        "- ترجم المصطلحات الأكاديمية للعربية (مثل Lab ← المختبر، Kalite ← الجودة، İş yeri ← التدريب الميداني، devamsızlık ← الغياب، föy ← ملف التطبيق، dataset ← مجموعة البيانات) وأبقِ فقط أسماء الأساتذة والملفات والاختصارات (Classroom/Colab/VTYS) باللاتينية.\n"
+        "- ترجم المصطلحات الأكاديمية للعربية (مثل Lab ← المختبر، hoca ← الأستاذ أو المحاضر وتجنب كتابة هوقا، Kalite ← الجودة، İş yeri ← التدريب الميداني، devamsızlık ← الغياب، föy ← ملف التطبيق، dataset ← مجموعة البيانات) وأبقِ فقط أسماء الأساتذة والملفات والاختصارات (Classroom/Colab/VTYS) باللاتينية.\n"
         "- اذكر النتيجة النهائية والجواب بوضوح، وافصل بين أرقام الواجبات/الأسابيع (11، 12، 13) وبين التواريخ.\n"
         "- صِغ كل عنصر في summary_bullets كـ «عنوان قصير: ملخص واضح من جملة أو جملتين»، وامنع التكرار بين الأقسام الثلاثة (announcements للمواعيد الرسمية، action_items لمهام قصيرة تبدأ بفعل)."
     )

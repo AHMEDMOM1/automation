@@ -204,7 +204,7 @@ def _format_chat_scope_label(scope: str, short: bool = False) -> str:
 
 
 def _render_chat_welcome_text(chat_id: str) -> str:
-    """Build the Arabic RTL welcome card for interactive chatbot mode."""
+    """Build the clean list-based Arabic RTL welcome card for interactive chatbot mode."""
     prefs = get_user_prefs(chat_id)
     scope_lbl = _format_chat_scope_label(prefs.get("chat_scope", "selected"))
     selected_count = len(prefs["selected_groups"])
@@ -212,15 +212,18 @@ def _render_chat_welcome_text(chat_id: str) -> str:
     return "\n".join([
         "\u200F💬 *وضع المساعد الذكي (Chatbot)*",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"\u200F📂 *نطاق البحث:* {scope_lbl} ({selected_count} / {total_count})",
-        "\u200F⚡ يجيب فوراً من أرشيف رسائل واتساب مع ذكر المجموعة والمرسل والوقت.",
-        "\u200F🎓 ويدعم أيضاً أسئلة الدراسة والبرمجة والترجمة العامة.",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "\u200F*أمثلة للأسئلة:*",
-        "\u200F1. شو أهم شي صار آخر فترة في المجموعة؟",
-        "\u200F2. هل يوجد امتحان أو تأجيل درس أو واجب قريب؟",
-        "\u200F3. شو قال الأستاذ عن المختبر أو السلايدات؟",
         "",
+        "\u200F*أولاً: إعدادات الجلسة الحالية*",
+        f"\u200F1. نطاق البحث: {scope_lbl} ({selected_count} / {total_count}).",
+        "\u200F2. يجيب من أرشيف واتساب مع ذكر المجموعة والمرسل والوقت.",
+        "\u200F3. يدعم أيضاً أسئلة الدراسة والبرمجة والترجمة العامة.",
+        "",
+        "\u200F*ثانياً: أمثلة للأسئلة*",
+        "\u200F1. هل يوجد إلغاء أو تأجيل درس أو مختبر؟",
+        "\u200F2. ما هي آخر الواجبات والمواعيد والملفات؟",
+        "\u200F3. شو أهم شي صار آخر فترة في المجموعة؟",
+        "",
+        "━━━━━━━━━━━━━━━━━━━━━━",
         "\u200Fأرسل سؤالك الآن مباشرة، أو اكتب *خروج* للعودة إلى لوحة التلخيص:",
     ])
 
@@ -263,11 +266,14 @@ def _render_dashboard_text(
     return "\n".join([
         "\u200F🎛 *لوحة التحكم بالتلخيص*",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"\u200F👥 *المجموعات:* {selected_count} / {total_count}",
-        f"\u200F⏱ *الفترة:* {_format_time_window_label(eff_tw)} (قراءة كامل الفترة)",
-        f"\u200F💬 *أهم الرسائل الملخّصة:* حتى {msg_limit} رسالة من الفترة",
-        f"\u200F🎯 *حد النقاط والمهام:* {_format_tasks_label(max_tasks)}",
-        f"\u200F🏷 *نوع الرسائل:* {format_message_types_label(prefs['message_types'])}",
+        "",
+        "\u200F*أولاً: الإعدادات النشطة*",
+        f"\u200F1. المجموعات: {selected_count} / {total_count}",
+        f"\u200F2. الفترة: {_format_time_window_label(eff_tw)} (قراءة كامل الفترة)",
+        f"\u200F3. أهم الرسائل الملخّصة: حتى {msg_limit} رسالة من الفترة",
+        f"\u200F4. حد النقاط والمهام: {_format_tasks_label(max_tasks)}",
+        f"\u200F5. نوع الرسائل: {format_message_types_label(prefs['message_types'])}",
+        "",
         "━━━━━━━━━━━━━━━━━━━━━━",
         "\u200Fاضغط على أي مجموعة للتبديل أو عدّل الإعدادات ثم اضغط بدء التلخيص:",
     ])
@@ -278,11 +284,14 @@ def _render_settings_text(chat_id: str) -> str:
     return "\n".join([
         "\u200F⚙️ *إعدادات التلخيص المحفوظة*",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"\u200F💬 *أهم الرسائل الملخّصة:* حتى {prefs['message_limit']} رسالة من الفترة لكل مجموعة",
-        f"\u200F🎯 *حد النقاط والمهام:* {_format_tasks_label(prefs['max_tasks'])}",
-        f"\u200F⏱ *الفترة الافتراضية:* {_format_time_window_label(prefs['time_window'])}",
-        f"\u200F🏷 *نوع الرسائل الافتراضي:* {format_message_types_label(prefs['message_types'])}",
-        f"\u200F👥 *المجموعات المختارة:* {len(prefs['selected_groups'])} / {len(WHATSAPP_GROUP_NAMES)}",
+        "",
+        "\u200F*أولاً: القيم الحالية*",
+        f"\u200F1. أهم الرسائل الملخّصة: حتى {prefs['message_limit']} رسالة/مجموعة",
+        f"\u200F2. حد النقاط والمهام: {_format_tasks_label(prefs['max_tasks'])}",
+        f"\u200F3. الفترة الافتراضية: {_format_time_window_label(prefs['time_window'])}",
+        f"\u200F4. نوع الرسائل الافتراضي: {format_message_types_label(prefs['message_types'])}",
+        f"\u200F5. المجموعات المختارة: {len(prefs['selected_groups'])} / {len(WHATSAPP_GROUP_NAMES)}",
+        "",
         "━━━━━━━━━━━━━━━━━━━━━━",
         "\u200Fاختر ما تريد تعديله وسيتم حفظه تلقائياً:",
     ])
@@ -701,6 +710,10 @@ async def _run_chat_question(
                         question,
                         scope,
                         selected,
+                        True,
+                        None,
+                        None,
+                        None,
                         True,
                     ),
                     timeout=timeout_sec,
@@ -1314,24 +1327,33 @@ async def status_handler(
     prefs = get_user_prefs(chat_id)
     lines = [
         "\u200F📊 *حالة البوت والخدمات*",
-        f"\u200F• خادم FreeLLMAPI: {llm_status}",
-        f"\u200F• محرّك واتساب: {backend_label}",
-        f"\u200F• جلسة واتساب: {wa_profile_status}",
-        f"\u200F• الجدولة اليومية: {auto_status}",
-        f"\u200F• عدد المجموعات المراقبة: {len(WHATSAPP_GROUP_NAMES)}",
-        f"\u200F• حد الرسائل لكل مجموعة: أهم {prefs['message_limit']} رسالة من الفترة",
-        f"\u200F• حد النقاط والمهام: {_format_tasks_label(prefs['max_tasks'])}",
-        f"\u200F• نوع الرسائل: {format_message_types_label(prefs['message_types'])}",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "",
+        "\u200F*أولاً: حالة الخدمات*",
+        f"\u200F1. خادم FreeLLMAPI: {llm_status}",
+        f"\u200F2. محرّك واتساب: {backend_label}",
+        f"\u200F3. جلسة واتساب: {wa_profile_status}",
+        f"\u200F4. الجدولة اليومية: {auto_status}",
+        "",
+        "\u200F*ثانياً: إعداداتك الحالية*",
+        f"\u200F1. المجموعات المراقبة: {len(WHATSAPP_GROUP_NAMES)}",
+        f"\u200F2. حد الرسائل لكل مجموعة: أهم {prefs['message_limit']} رسالة",
+        f"\u200F3. حد النقاط والمهام: {_format_tasks_label(prefs['max_tasks'])}",
+        f"\u200F4. نوع الرسائل: {format_message_types_label(prefs['message_types'])}",
+        f"\u200F5. نطاق المساعد الذكي: {_format_chat_scope_label(prefs.get('chat_scope', 'selected'))}",
     ]
     if state_lines:
-        lines.append("\u200F• آخر تحديث للمجموعات:")
-        lines.extend(state_lines)
+        lines.append("")
+        lines.append("\u200F*ثالثاً: آخر تحديث للمجموعات*")
+        for idx, sl in enumerate(state_lines, 1):
+            clean_sl = sl.lstrip("\u200f• ").strip()
+            lines.append(f"\u200F{idx}. {clean_sl}")
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 def _format_last_digest_text() -> tuple[str | None, str]:
-    """Return (formatted_markdown, fallback_notice) from latest digest JSON."""
+    """Return (formatted_markdown, fallback_notice) from latest digest JSON in numbered lists."""
     digests_dir = DIGEST_ARTIFACTS_DIR
     files = (
         sorted(digests_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1350,15 +1372,19 @@ def _format_last_digest_text() -> tuple[str | None, str]:
     if not digests:
         return None, "ℹ️ آخر تشغيل مسجّل لم يحتوِ على ملخصات."
 
-    lines = ["\u200F🗂 *آخر ملخص محفوظ:*", ""]
+    lines = [
+        "\u200F🗂 *آخر ملخص محفوظ*",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "",
+    ]
     for d in digests:
         gname = _scrub_phone_numbers(d.get("group_name", ""))
         lines.append(f"\u200F📌 *{gname}*")
-        for b in (d.get("summary_bullets") or [])[:4]:
-            lines.append(f"\u200F  🔹 {_scrub_phone_numbers(str(b))}")
+        for idx, b in enumerate((d.get("summary_bullets") or [])[:5], 1):
+            lines.append(f"\u200F{idx}. {_scrub_phone_numbers(str(b))}")
         lines.append("")
 
-    return "\n".join(lines)[:4000], ""
+    return "\n".join(lines).strip(), ""
 
 
 async def last_handler(
@@ -1376,10 +1402,7 @@ async def last_handler(
     if not text:
         await update.message.reply_text(notice)
         return
-    try:
-        await update.message.reply_text(text, parse_mode="Markdown")
-    except Exception:
-        await update.message.reply_text(text)
+    await _send_chunked_reply(update.message, text)
 
 
 async def start_handler(
@@ -1513,19 +1536,23 @@ async def _text_router_handler(
         return
 
     await update.message.reply_text(
-        "\u200Fℹ️ *الأوامر والأزرار المتاحة:*\n\n"
-        "\u200F• /start — القائمة الرئيسية والأزرار السريعة\n"
-        "\u200F• /furat_digest — لوحة اختيار المجموعات والتلخيص (أو `/furat_digest 48h 60`)\n"
-        "\u200F• /settings — ضبط الإعدادات المحفوظة\n"
-        "\u200F• /limit 60 — تعيين عدد الرسائل لكل مجموعة\n"
-        "\u200F• /tasks 8 — تحديد عدد النقاط والمهام (أو `auto`)\n"
-        "\u200F• /types — اختيار نوع الرسائل المطلوب تلخيصها\n"
-        "\u200F• /chat — فتح المساعد الذكي للسؤال عن رسائل المجموعات\n"
-        "\u200F• /ask سؤالك — طرح سؤال مباشر للمساعد\n"
-        "\u200F• /last — عرض آخر ملخص محفوظ فوراً\n"
-        "\u200F• /status — حالة الخادم والجلسة والإعدادات\n"
-        "\u200F• /login_wa — تسجيل دخول واتساب عبر QR\n"
-        "\u200F• /myid — عرض معرّف محادثتك",
+        "\u200Fℹ️ *الأوامر والأزرار المتاحة*\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "\u200F*أولاً: التلخيص والإعدادات*\n"
+        "\u200F1. /start — القائمة الرئيسية والأزرار السريعة\n"
+        "\u200F2. /furat_digest — لوحة اختيار المجموعات والتلخيص\n"
+        "\u200F3. /settings — ضبط الإعدادات المحفوظة\n"
+        "\u200F4. /limit 60 — تعيين عدد الرسائل لكل مجموعة\n"
+        "\u200F5. /tasks 8 — تحديد عدد النقاط والمهام (أو `auto`)\n"
+        "\u200F6. /types — اختيار نوع الرسائل المطلوب تلخيصها\n"
+        "\u200F7. /last — عرض آخر ملخص محفوظ فوراً\n\n"
+        "\u200F*ثانياً: المساعد الذكي*\n"
+        "\u200F1. /chat — فتح وضع المحادثة عن رسائل المجموعات\n"
+        "\u200F2. /ask سؤالك — طرح سؤال مباشر للمساعد\n\n"
+        "\u200F*ثالثاً: الحساب والحالة*\n"
+        "\u200F1. /status — حالة الخادم والجلسة والإعدادات\n"
+        "\u200F2. /login_wa — تسجيل دخول واتساب عبر QR\n"
+        "\u200F3. /myid — عرض معرّف محادثتك",
         reply_markup=_build_main_reply_keyboard(),
         parse_mode="Markdown",
     )

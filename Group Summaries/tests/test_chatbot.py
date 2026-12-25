@@ -257,7 +257,7 @@ class ChatbotLLMAndFormattingTests(unittest.TestCase):
         fake_client.post.side_effect = _fake_post
 
         with mock.patch.object(settings, "FREELLMAPI_API_KEY", "test-key"), mock.patch.object(
-            settings, "FREELLMAPI_MODEL", "nemotron-3-ultra-550b"
+            settings, "FREELLMAPI_MODEL", "nemotron-3.5-super-vl"
         ), mock.patch.object(cb.httpx, "Client", return_value=fake_client):
             out = cb.ask_chatbot(
                 "u1",
@@ -453,7 +453,9 @@ class ChatbotBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
             bot, "ask_chatbot", return_value=fake_res
         ) as mocked_ref:
             await bot.callback_handler(SimpleNamespace(callback_query=query_ref), SimpleNamespace())
-        mocked_ref.assert_called_once_with("100", "هل يوجد امتحان؟", "all", ["G1", "G2"], True)
+        mocked_ref.assert_called_once_with(
+            "100", "هل يوجد امتحان؟", "all", ["G1", "G2"], True, None, None, None, True
+        )
 
         # 5. Clear memory clears history while staying in chat mode
         query_clr = SimpleNamespace(
@@ -493,6 +495,77 @@ class ChatbotBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p1["chat_scope"], "all")
         p2 = up.update_user_prefs("100", {"chat_scope": "invalid_value"}, store_path=self.store)
         self.assertEqual(p2["chat_scope"], "selected")
+
+    def test_audit_regressions_cancellation_prefixes_greeting_followup_and_lists(self) -> None:
+        # 1. Pure greeting returns fast-path numbered list with zero HTTP calls
+        with mock.patch.object(cb.httpx, "Client") as mocked_http:
+            g_out = cb.ask_chatbot(
+                "g1",
+                "مرحبا",
+                scope="selected",
+                selected_groups=["Yazılım 2. Öğretim 3. Sınıf"],
+                data_dir=self.data_dir if hasattr(self, "data_dir") else Path(self.tmp.name),
+                history_path=self.history,
+            )
+        mocked_http.assert_not_called()
+        self.assertEqual(g_out["model_used"], "greeting_fast_path")
+        self.assertIn("\u200F1. ", g_out["formatted_text"])
+
+        # 2. Arabic prefix stripping + typo/transliteration synonyms ("تعطيل او ابطال لدرس", "خبرية")
+        self.assertIn("درس", cb._tokenize_query("شوف اذا في تعطيل او ابطال لدرس"))
+        self.assertIn("خبرية".replace("ة", "ه"), cb._tokenize_query("الواجبات الخبرية"))
+        self.assertTrue(cb._is_cancellation_combo("vtys lab kesin yok degil mi", ""))
+        self.assertTrue(cb._is_cancellation_combo("haftaya artik laboratuvar olmayacak", ""))
+
+        # 3. Markdown headings and unordered dashes normalize cleanly to RTL numbered lists
+        messy = "## أولاً: النتيجة\n- نقطة أولى حول lab_file\n- نقطة ثانية\n### ثانياً: المصدر\n• تفصيل إضافي\n📌 G1 | Ali | 2026-12-25 12:00"
+        formatted = cb.ensure_rtl_lines(messy)
+        self.assertNotIn("##", formatted)
+        self.assertIn("\u200F*أولاً: النتيجة*", formatted)
+        self.assertIn("\u200F1. نقطة أولى حول lab file", formatted)
+        self.assertIn("\u200F2. نقطة ثانية", formatted)
+        self.assertIn("\u200F*ثانياً: المصدر*", formatted)
+        self.assertIn("\u200F1. تفصيل إضافي", formatted)
+        self.assertIn("\u200F   📌 G1 | Ali | 2026-12-25 12:00", formatted)
+
+        # 4. 404 stale-model cooldown prevents repeating dead catalog entries
+        sg._reset_model_cooldowns()
+        sg._record_model_cooldown("dead-model", 404, "not found or removed upstream")
+        self.assertNotIn("dead-model", sg._filter_cooled_models(["dead-model", "live-1", "live-2"]))
+        sg._reset_model_cooldowns()
+
+        # 5. Follow-up question inherits topic from prior user turn, standalone holiday question does NOT
+        hist = [
+            {"role": "user", "content": "هل يوجد واجب فيزيك؟"},
+            {"role": "assistant", "content": "نعم يوجد."},
+        ]
+        self.assertEqual(cb._extract_followup_prior_question("متى موعده؟", hist), "هل يوجد واجب فيزيك؟")
+        self.assertEqual(cb._extract_followup_prior_question("في عطلة اليوم؟", hist), "")
+
+        # 5b. Relative age tags and Dec->Jan year rollover hint prevent stale "اليوم" & wrong year
+        ref_dt = datetime(2026, 12, 25, 16, 0, tzinfo=settings.LOCAL_TZ)
+        self.assertEqual(cb._format_relative_age("2026-12-25T10:00:00+03:00", ref_dt), "اليوم")
+        self.assertEqual(cb._format_relative_age("2026-12-24T10:00:00+03:00", ref_dt), "أمس")
+        self.assertEqual(cb._format_relative_age("2026-11-30T17:22:00+03:00", ref_dt), "منذ 25 يوماً")
+        sys_p = cb._build_system_prompt("المجموعات المختارة", "2026-12-24 20:46", ["G1"], now_dt=ref_dt)
+        self.assertIn("2027", sys_p)
+        self.assertIn("التعليم المسائي", sys_p)
+
+        # 6. Refresh replaces last matching (user, assistant) pair instead of duplicating
+        cb._save_turn("r1", "هل يوجد مختبر؟", "جواب قديم", history_path=self.history)
+        cb._save_turn("r1", "هل يوجد مختبر؟", "جواب محدّث", history_path=self.history, replace_last_if_same=True)
+        h_after = cb.get_chat_history("r1", history_path=self.history)
+        self.assertEqual(len(h_after), 2)
+        self.assertEqual(h_after[-1]["content"], "جواب محدّث")
+
+        # 7. Empty selected_groups skips sync safely instead of falling back to all groups
+        with mock.patch.object(settings, "WHATSAPP_SOURCE", "neonize"), mock.patch.object(
+            wn, "fetch_messages_neonize"
+        ) as mocked_fetch:
+            st, warn = cb._maybe_sync_whatsapp("selected", [], None, None)
+        mocked_fetch.assert_not_called()
+        self.assertEqual(st, "skipped")
+        self.assertIn("لم تختر أي مجموعة", warn)
 
 
 if __name__ == "__main__":

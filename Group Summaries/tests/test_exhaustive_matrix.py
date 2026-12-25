@@ -775,7 +775,7 @@ class AuditRegressionTests(unittest.TestCase):
         sg._reset_model_cooldowns()
         self.assertEqual(
             sg._resolve_model_chain("auto")[:3],
-            ["nemotron-3-ultra-550b", "qwen2.5-vl-72b", "mistral-small-3.2-24b"],
+            ["nemotron-3.5-super-vl", "mistral-small-3.2-24b", "nemotron-3.5-lightning"],
         )
         self.assertEqual(sg._resolve_model_chain("auto")[-1], "auto")
         self.assertEqual(sg._resolve_model_chain("custom-model")[0], "custom-model")
@@ -842,7 +842,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(fake_client.post.call_count, 3)
         self.assertEqual(
             sent_models,
-            ["nemotron-3-ultra-550b", "qwen2.5-vl-72b", "mistral-small-3.2-24b"],
+            ["nemotron-3.5-super-vl", "mistral-small-3.2-24b", "nemotron-3.5-lightning"],
         )
         self.assertEqual(sent_payloads[0].get("reasoning_effort"), "none")
         self.assertNotIn("reasoning_effort", sent_payloads[1])
@@ -1029,13 +1029,13 @@ class AuditRegressionTests(unittest.TestCase):
         rendered = tg._format_digest(digest_clean)
         lines = rendered.splitlines()
 
-        # Titled Arabic bullets split cleanly onto bold headline + indented body with blank separator
-        self.assertIn("\u200F🔹 *مختبر الذكاء الاصطناعي:*", lines)
-        self.assertIn("\u200F🔔 *واجب الذكاء الاصطناعي والأنظمة الخبيرة*", lines)
+        # Titled Arabic bullets split cleanly onto numbered bold headline + indented body with blank separator
+        self.assertIn("\u200F1. *مختبر الذكاء الاصطناعي:*", lines)
+        self.assertIn("\u200F1. *واجب الذكاء الاصطناعي والأنظمة الخبيرة*", lines)
         # Date sits on its own dedicated RTL line rather than scrambled inline
         self.assertIn("\u200F   🗓 الموعد: 2026-11-27", lines)
         self.assertIn("\u200F   ↳ التسليم عبر Classroom للتمرين 11 و12 و13 حتى الساعة 23:59.", lines)
-        self.assertIn("\u200F✅ إحضار وثيقة التدريب الميداني للتوقيع من الأستاذ Resul.", lines)
+        self.assertIn("\u200F1. ✅ إحضار وثيقة التدريب الميداني للتوقيع من الأستاذ Resul.", lines)
         # Phone scrubbed, unbalanced underscore cleaned, zero unbalanced Markdown markers
         self.assertNotIn("05381234567", rendered)
         self.assertIn("[redacted]", rendered)

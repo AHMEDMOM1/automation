@@ -173,11 +173,12 @@ def _clean_md_text(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
-def _format_bullet_lines(raw_bullet: str) -> list[str]:
-    """Render titled Arabic bullets as a bold headline + indented body for clean scannability."""
+def _format_bullet_lines(raw_bullet: str, index: int | None = None) -> list[str]:
+    """Render titled Arabic bullets as a bold numbered item + indented body for clean scannability."""
     cleaned = _clean_md_text(str(raw_bullet))
     if not cleaned:
         return []
+    prefix = f"{index}." if index is not None else "🔹"
     if ":" in cleaned and not cleaned.startswith("["):
         topic, rest = cleaned.split(":", 1)
         topic = topic.strip()
@@ -190,10 +191,10 @@ def _format_bullet_lines(raw_bullet: str) -> list[str]:
             and len(rest) >= 8
         ):
             return [
-                f"\u200F🔹 *{topic}:*",
+                f"\u200F{prefix} *{topic}:*",
                 f"\u200F   {rest}",
             ]
-    return [f"\u200F🔹 {cleaned}"]
+    return [f"\u200F{prefix} {cleaned}"]
 
 
 def _format_header(
@@ -265,41 +266,47 @@ def _format_digest(digest: dict[str, Any]) -> str:
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     lines.append("")
 
-    # Summary
+    # Summary (numbered list layout)
     if digest.get("summary_bullets"):
         lines.append("\u200F📝 *الملخص:*")
         lines.append("")
+        b_idx = 0
         for bullet in digest["summary_bullets"]:
-            bullet_lines = _format_bullet_lines(str(bullet))
+            bullet_lines = _format_bullet_lines(str(bullet), index=b_idx + 1)
             if bullet_lines:
+                b_idx += 1
                 lines.extend(bullet_lines)
                 lines.append("")
 
-    # Announcements (date placed on its own dedicated RTL line to avoid BiDi scrambling)
+    # Announcements (numbered list; date on its own dedicated RTL line to avoid BiDi scrambling)
     if digest.get("announcements"):
         lines.append("\u200F📢 *الإعلانات والمواعيد:*")
         lines.append("")
+        a_idx = 0
         for ann in digest["announcements"]:
             date_val = _clean_md_text(str(ann.get("date") or ""))
             title = _clean_md_text(str(ann.get("title", "")))
             details = _clean_md_text(str(ann.get("details", "")))
             if not title and not details:
                 continue
-            lines.append(f"\u200F🔔 *{title or 'تنويه مهم'}*")
+            a_idx += 1
+            lines.append(f"\u200F{a_idx}. *{title or 'تنويه مهم'}*")
             if date_val:
                 lines.append(f"\u200F   🗓 الموعد: {date_val}")
             if details:
                 lines.append(f"\u200F   ↳ {details}")
             lines.append("")
 
-    # Action items
+    # Action items (numbered list)
     if digest.get("action_items"):
         lines.append("\u200F⚡ *المطلوب منك:*")
         lines.append("")
+        t_idx = 0
         for item in digest["action_items"]:
             cleaned_item = _clean_md_text(str(item))
             if cleaned_item:
-                lines.append(f"\u200F✅ {cleaned_item}")
+                t_idx += 1
+                lines.append(f"\u200F{t_idx}. ✅ {cleaned_item}")
         lines.append("")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
@@ -310,7 +317,7 @@ def _format_digest(digest: dict[str, Any]) -> str:
 
 
 def _chunk_text(text: str, max_len: int) -> list[str]:
-    """Split text into chunks that fit within Telegram's limit."""
+    """Split text into chunks within Telegram's limit, preferring paragraph/list boundaries."""
     if len(text) <= max_len:
         return [text]
 
@@ -319,11 +326,13 @@ def _chunk_text(text: str, max_len: int) -> list[str]:
         if len(text) <= max_len:
             chunks.append(text)
             break
-        # Try to split at the last newline before limit
-        split_at = text.rfind("\n", 0, max_len)
+        # Prefer splitting between sections/list items (blank line) before mid-item line break
+        split_at = text.rfind("\n\n", int(max_len * 0.35), max_len)
+        if split_at == -1:
+            split_at = text.rfind("\n", 0, max_len)
         if split_at == -1:
             split_at = max_len
-        chunks.append(text[:split_at])
+        chunks.append(text[:split_at].rstrip("\n"))
         text = text[split_at:].lstrip("\n")
     return chunks
 
