@@ -46,6 +46,8 @@ EXPECTED_COMMANDS = [
     "limit",
     "tasks",
     "types",
+    "chat",
+    "ask",
     "last",
     "status",
     "login_wa",

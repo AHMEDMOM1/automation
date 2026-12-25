@@ -21,6 +21,7 @@ MIN_MESSAGE_LIMIT = 5
 MAX_MESSAGE_LIMIT = 500
 MIN_MAX_TASKS = 0
 MAX_MAX_TASKS = 30
+VALID_CHAT_SCOPES = ("selected", "all")
 
 _PREFS_LOCK = threading.Lock()
 _DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
@@ -61,11 +62,11 @@ def default_prefs(available_groups: list[str] | None = None) -> dict[str, Any]:
     )
     return {
         "selected_groups": groups,
-        "chat_scope": "selected",  # "selected" | "all"
         "time_window": settings.DEFAULT_TIME_WINDOW,
         "message_limit": clamp_message_limit(settings.LAST_N_MESSAGES),
         "max_tasks": 0,
         "message_types": list(settings.DEFAULT_MESSAGE_TYPES),
+        "chat_scope": "selected",
         "awaiting_input": "",
     }
 
@@ -108,18 +109,17 @@ def _normalize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
         selected = defaults["selected_groups"]
 
     tw = str(raw.get("time_window") or defaults["time_window"]).strip() or defaults["time_window"]
+    raw_scope = str(raw.get("chat_scope") or defaults["chat_scope"]).strip().lower()
+    chat_scope = raw_scope if raw_scope in VALID_CHAT_SCOPES else "selected"
     awaiting = str(raw.get("awaiting_input") or "").strip()
-    chat_scope = str(raw.get("chat_scope") or defaults.get("chat_scope") or "selected").strip()
-    if chat_scope not in ("selected", "all"):
-        chat_scope = "selected"
 
     return {
         "selected_groups": selected,
         "time_window": tw,
-        "chat_scope": chat_scope,
         "message_limit": clamp_message_limit(raw.get("message_limit", defaults["message_limit"])),
         "max_tasks": clamp_max_tasks(raw.get("max_tasks", defaults["max_tasks"])),
         "message_types": settings.normalize_message_types(raw.get("message_types")),
+        "chat_scope": chat_scope,
         "awaiting_input": awaiting,
     }
 

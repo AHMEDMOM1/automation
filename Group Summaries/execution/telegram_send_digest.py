@@ -32,14 +32,22 @@ BACKOFF_BASE = 2  # seconds
 
 
 _PHONE_CANDIDATE_RE = re.compile(r"\+?\d[\d\s\-\(\)]{7,}\d")
-_CALENDAR_DATE_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$")
+_CALENDAR_DATE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})(?:[\sT]\d{1,2})?$"
+)
 
 
-def _is_phone_number_match(raw: str) -> bool:
-    """Return True if candidate looks like a real phone number rather than a calendar date."""
+def _is_phone_number_match(raw: str, full_text: str = "", end_pos: int = -1) -> bool:
+    """Return True if candidate looks like a real phone number rather than a calendar date/timestamp."""
     s = raw.strip()
     if _CALENDAR_DATE_RE.match(s):
-        return False
+        # Protect YYYY-MM-DD, DD-MM-YYYY, and YYYY-MM-DD HH(:MM) timestamps
+        if re.match(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$", s):
+            return False
+        if end_pos >= 0 and full_text[end_pos : end_pos + 3] and re.match(r"^:\d{2}", full_text[end_pos : end_pos + 3]):
+            return False
+        if re.match(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})[\sT](?:[01]?\d|2[0-3])$", s):
+            return False
     digits = re.sub(r"\D", "", s)
     return (s.startswith("+") and len(digits) >= 8) or len(digits) >= 10
 
@@ -58,7 +66,7 @@ def _scrub_phone_numbers(text: str) -> str:
     def _replace(match: re.Match[str]) -> str:
         nonlocal replacements
         cand = match.group(0)
-        if _is_phone_number_match(cand):
+        if _is_phone_number_match(cand, text, match.end()):
             replacements += 1
             return "[redacted]"
         return cand

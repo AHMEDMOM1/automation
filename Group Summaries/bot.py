@@ -58,7 +58,17 @@ from config.settings import (
     format_message_types_label,
     normalize_message_types,
 )
-from execution.telegram_send_digest import _scrub_phone_numbers, send_photo
+from execution.chatbot import (
+    ask_chatbot,
+    clear_chat_history,
+    get_last_question,
+)
+from execution.telegram_send_digest import (
+    MAX_MESSAGE_LENGTH,
+    _chunk_text,
+    _scrub_phone_numbers,
+    send_photo,
+)
 from execution.user_prefs import (
     MAX_MAX_TASKS,
     MAX_MESSAGE_LIMIT,
@@ -98,8 +108,8 @@ _BTN_NEW_DIGEST = "📋 تلخيص جديد"
 _BTN_LAST_DIGEST = "🗂 آخر ملخص"
 _BTN_SETTINGS = "⚙️ إعدادات التلخيص"
 _BTN_STATUS = "📊 حالة البوت"
-_BTN_LOGIN_WA = "📱 ربط واتساب"
 _BTN_CHAT = "💬 اسأل المساعد"
+_BTN_LOGIN_WA = "📱 ربط واتساب"
 
 _TIME_LABELS = {
     "6h": "آخر 6 ساعات",
@@ -180,11 +190,63 @@ def _build_main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             [_BTN_NEW_DIGEST, _BTN_LAST_DIGEST],
-            [_BTN_CHAT, _BTN_SETTINGS],
-            [_BTN_STATUS, _BTN_LOGIN_WA],
+            [_BTN_SETTINGS, _BTN_STATUS],
+            [_BTN_CHAT, _BTN_LOGIN_WA],
         ],
         resize_keyboard=True,
     )
+
+
+def _format_chat_scope_label(scope: str, short: bool = False) -> str:
+    if str(scope).strip().lower() == "all":
+        return "الكل" if short else "كل المجموعات المؤرشفة"
+    return "المختارة" if short else "المجموعات المختارة"
+
+
+def _render_chat_welcome_text(chat_id: str) -> str:
+    """Build the Arabic RTL welcome card for interactive chatbot mode."""
+    prefs = get_user_prefs(chat_id)
+    scope_lbl = _format_chat_scope_label(prefs.get("chat_scope", "selected"))
+    selected_count = len(prefs["selected_groups"])
+    total_count = len(WHATSAPP_GROUP_NAMES)
+    return "\n".join([
+        "\u200F💬 *وضع المساعد الذكي (Chatbot)*",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"\u200F📂 *نطاق البحث:* {scope_lbl} ({selected_count} / {total_count})",
+        "\u200F⚡ يجيب فوراً من أرشيف رسائل واتساب مع ذكر المجموعة والمرسل والوقت.",
+        "\u200F🎓 ويدعم أيضاً أسئلة الدراسة والبرمجة والترجمة العامة.",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "\u200F*أمثلة للأسئلة:*",
+        "\u200F1. شو أهم شي صار آخر فترة في المجموعة؟",
+        "\u200F2. هل يوجد امتحان أو تأجيل درس أو واجب قريب؟",
+        "\u200F3. شو قال الأستاذ عن المختبر أو السلايدات؟",
+        "",
+        "\u200Fأرسل سؤالك الآن مباشرة، أو اكتب *خروج* للعودة إلى لوحة التلخيص:",
+    ])
+
+
+def _build_chat_keyboard(
+    chat_id: str, include_refresh: bool = False
+) -> InlineKeyboardMarkup:
+    """Compact inline controls for chatbot mode."""
+    prefs = get_user_prefs(chat_id)
+    scope_short = _format_chat_scope_label(prefs.get("chat_scope", "selected"), short=True)
+    rows: list[list[InlineKeyboardButton]] = []
+    if include_refresh or get_last_question(chat_id):
+        rows.append([
+            InlineKeyboardButton(
+                "🔄 تحديث من واتساب وإعادة الإجابة",
+                callback_data="chat_refresh",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(f"📂 النطاق: {scope_short}", callback_data="chat_scope:toggle"),
+        InlineKeyboardButton("🧹 مسح الذاكرة", callback_data="chat_clear"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔙 خروج للوحة التلخيص", callback_data="chat_exit"),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 def _render_dashboard_text(
@@ -343,20 +405,6 @@ def _build_keyboard(chat_id: str, view: str = "main") -> InlineKeyboardMarkup:
         ])
         return InlineKeyboardMarkup(buttons)
 
-    if view == "chat":
-        # CHAT MODE KEYBOARD
-        is_selected = prefs.get("chat_scope", "selected") == "selected"
-        scope_lbl = "المجموعات المختارة" if is_selected else "كل المجموعات"
-        buttons.append([
-            InlineKeyboardButton(f"🔗 النطاق: {scope_lbl}", callback_data="chat_scope:toggle"),
-            InlineKeyboardButton("🔄 تحديث", callback_data="chat_refresh"),
-        ])
-        buttons.append([
-            InlineKeyboardButton("🧹 مسح الذاكرة", callback_data="chat_clear"),
-            InlineKeyboardButton("🚪 خروج", callback_data="chat_exit"),
-        ])
-        return InlineKeyboardMarkup(buttons)
-
     if view == "settings":
         buttons.extend([
             [InlineKeyboardButton(f"💬 عدد الرسائل: {active_limit} رسالة", callback_data="menu_limit")],
@@ -394,6 +442,9 @@ def _build_keyboard(chat_id: str, view: str = "main") -> InlineKeyboardMarkup:
             f"🏷 النوع: {format_message_types_label(prefs['message_types'], short=True)}",
             callback_data="menu_types",
         )
+    ])
+    buttons.append([
+        InlineKeyboardButton("💬 اسأل المساعد", callback_data="open_chat"),
     ])
     buttons.append([
         InlineKeyboardButton("🚀 بدء التلخيص الآن", callback_data="ok"),
@@ -593,10 +644,125 @@ async def tasks_handler(
     await _send_dashboard(update.message, chat_id, view="main")
 
 
+async def _send_chunked_reply(
+    message: Any,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Send long Arabic text safely split under Telegram's 4096-char limit."""
+    chunks = _chunk_text(text, MAX_MESSAGE_LENGTH)
+    for idx, chunk in enumerate(chunks):
+        kb = reply_markup if idx == len(chunks) - 1 else None
+        try:
+            await message.reply_text(chunk, reply_markup=kb, parse_mode="Markdown")
+        except BadRequest:
+            await message.reply_text(chunk, reply_markup=kb)
+
+
+async def _run_chat_question(
+    message: Any,
+    chat_id: str,
+    question: str,
+    sync_first: bool = False,
+) -> None:
+    """Invoke chatbot off the event loop and reply with clean RTL chunks and controls."""
+    if sync_first:
+        status_text = (
+            "\u200F🔄 جاري تحديث رسائل واتساب ثم إعادة الإجابة عن سؤالك…\n"
+            "\u200F(قد يستغرق ذلك دقيقة إلى ثلاث دقائق إذا كان هناك تراكم)"
+        )
+        timeout_sec = 450.0
+    else:
+        status_text = "\u200F⏳ جاري البحث في أرشيف الرسائل وصياغة الإجابة…"
+        timeout_sec = 180.0
+
+    status_msg = await message.reply_text(status_text)
+    prefs = get_user_prefs(chat_id)
+    scope = str(prefs.get("chat_scope", "selected"))
+    selected = list(prefs["selected_groups"])
+
+    try:
+        if sync_first:
+            if _digest_lock.locked():
+                try:
+                    await status_msg.edit_text(
+                        "\u200F⏳ يوجد طلب تلخيص أو تحديث قيد التنفيذ حالياً، يرجى الانتظار ثم المحاولة مجدداً."
+                    )
+                except BadRequest:
+                    await message.reply_text(
+                        "\u200F⏳ يوجد طلب تلخيص أو تحديث قيد التنفيذ حالياً، يرجى الانتظار ثم المحاولة مجدداً."
+                    )
+                return
+            async with _digest_lock:
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        ask_chatbot,
+                        chat_id,
+                        question,
+                        scope,
+                        selected,
+                        True,
+                    ),
+                    timeout=timeout_sec,
+                )
+        else:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(
+                    ask_chatbot,
+                    chat_id,
+                    question,
+                    scope,
+                    selected,
+                    False,
+                ),
+                timeout=timeout_sec,
+            )
+    except asyncio.TimeoutError:
+        logger.error("Chatbot request timed out after %.0fs (sync_first=%s)", timeout_sec, sync_first)
+        try:
+            await status_msg.edit_text(
+                "\u200F⏱️ انتهت مهلة الإجابة قبل وصول الرد. يرجى إعادة المحاولة أو تقليص النطاق.",
+                reply_markup=_build_chat_keyboard(chat_id, include_refresh=True),
+            )
+        except BadRequest:
+            await message.reply_text(
+                "\u200F⏱️ انتهت مهلة الإجابة قبل وصول الرد. يرجى إعادة المحاولة أو تقليص النطاق.",
+                reply_markup=_build_chat_keyboard(chat_id, include_refresh=True),
+            )
+        return
+    except Exception as exc:
+        logger.exception("Unexpected chatbot error: %s", exc)
+        try:
+            await status_msg.edit_text(
+                "\u200F❌ تعذّر إكمال الإجابة بسبب خطأ غير متوقع. حاول مرة أخرى بعد لحظات.",
+                reply_markup=_build_chat_keyboard(chat_id, include_refresh=True),
+            )
+        except BadRequest:
+            await message.reply_text(
+                "\u200F❌ تعذّر إكمال الإجابة بسبب خطأ غير متوقع. حاول مرة أخرى بعد لحظات.",
+                reply_markup=_build_chat_keyboard(chat_id, include_refresh=True),
+            )
+        return
+
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
+    formatted = str(res.get("formatted_text") or "").strip()
+    if not formatted:
+        formatted = "\u200Fلم أتمكن من صياغة إجابة الآن، يرجى المحاولة مجدداً."
+    await _send_chunked_reply(
+        message,
+        formatted,
+        reply_markup=_build_chat_keyboard(chat_id, include_refresh=True),
+    )
+
+
 async def chat_handler(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Handle /chat command — enter interactive chat mode with AI assistant."""
+    """Handle /chat and /ask — enter interactive chatbot mode or answer a one-shot query."""
     if not update.message or not update.effective_chat:
         return
     chat_id = str(update.effective_chat.id)
@@ -605,23 +771,31 @@ async def chat_handler(
         return
 
     update_user_prefs(chat_id, {"awaiting_input": "chat"})
-    prefs = get_user_prefs(chat_id)
-    scope = prefs.get("chat_scope", "selected")
-    scope_text = "المجموعات المختارة" if scope == "selected" else "كل المجموعات المؤرشفة"
+    inline_q = " ".join(context.args or []).strip()
+    if inline_q:
+        await _run_chat_question(update.message, chat_id, inline_q, sync_first=False)
+        return
 
-    text = (
-        "\u200F💬 *مرحباً بك في وضع المساعد الذكي (Chatbot)*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"\u200F🔗 *نطاق البحث الحالي:* {scope_text}\n"
-        "\u200Fأرسل أي سؤال عن المحاضرات، الامتحانات، العطل، الملفات، أو المواعيد وسأجيبك فوراً من أرشيف الرسائل مع ذكر المصدر والتاريخ.\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "\u200Fاكتب سؤالك الآن أو استخدم الأزرار بالأسفل:"
-    )
-    await update.message.reply_text(
-        text,
-        reply_markup=_build_keyboard(chat_id, view="chat"),
-        parse_mode="Markdown",
-    )
+    text = _render_chat_welcome_text(chat_id)
+    kb = _build_chat_keyboard(chat_id)
+    try:
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+    except BadRequest:
+        await update.message.reply_text(text, reply_markup=kb)
+
+
+async def types_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle /types — show multi-select message types dashboard."""
+    if not update.message or not update.effective_chat:
+        return
+    chat_id = str(update.effective_chat.id)
+    if not _is_authorized(chat_id):
+        await update.message.reply_text(_unauthorized_message())
+        return
+    update_user_prefs(chat_id, {"awaiting_input": ""})
+    await _send_dashboard(update.message, chat_id, view="types")
 
 
 async def callback_handler(
@@ -716,14 +890,72 @@ async def callback_handler(
         )
         return
 
-    if data in ("back_main", "cancel_input"):
-        if data == "cancel_input":
-            update_user_prefs(chat_id, {"awaiting_input": ""})
+    if data in ("back_main", "cancel_input", "chat_exit"):
+        update_user_prefs(chat_id, {"awaiting_input": ""})
         await _safe_edit(
             query,
             _render_dashboard_text(chat_id, _pending_args.get(chat_id)),
             reply_markup=_build_keyboard(chat_id, view="main"),
         )
+        return
+
+    # ── Interactive Chatbot Controls ──────────────────────────────
+    if data == "open_chat":
+        update_user_prefs(chat_id, {"awaiting_input": "chat"})
+        await _safe_edit(
+            query,
+            _render_chat_welcome_text(chat_id),
+            reply_markup=_build_chat_keyboard(chat_id),
+        )
+        return
+
+    if data == "chat_scope:toggle":
+        cur_scope = str(prefs.get("chat_scope", "selected")).lower()
+        new_scope = "all" if cur_scope != "all" else "selected"
+        update_user_prefs(chat_id, {"chat_scope": new_scope, "awaiting_input": "chat"})
+        scope_desc = _format_chat_scope_label(new_scope)
+        msg_text = str(getattr(query.message, "text", "") or "")
+        if "وضع المساعد الذكي" in msg_text:
+            await _safe_edit(
+                query,
+                _render_chat_welcome_text(chat_id),
+                reply_markup=_build_chat_keyboard(chat_id),
+            )
+        else:
+            try:
+                await query.edit_message_reply_markup(
+                    reply_markup=_build_chat_keyboard(chat_id, include_refresh=True)
+                )
+            except BadRequest:
+                pass
+            await query.message.reply_text(
+                f"\u200F📂 تم تبديل نطاق البحث إلى: *{scope_desc}*.",
+                parse_mode="Markdown",
+            )
+        return
+
+    if data == "chat_clear":
+        clear_chat_history(chat_id)
+        update_user_prefs(chat_id, {"awaiting_input": "chat"})
+        await _safe_edit(
+            query,
+            "\u200F🧹 تم مسح ذاكرة المحادثة السابقة.\n"
+            "\u200Fأرسل سؤالك الجديد مباشرة:",
+            reply_markup=_build_chat_keyboard(chat_id, include_refresh=False),
+            parse_mode=None,
+        )
+        return
+
+    if data == "chat_refresh":
+        last_q = get_last_question(chat_id)
+        if not last_q:
+            await query.message.reply_text(
+                "\u200Fℹ️ لا يوجد سؤال سابق لإعادة الإجابة عنه. أرسل سؤالك أولاً.",
+                reply_markup=_build_chat_keyboard(chat_id, include_refresh=False),
+            )
+            return
+        update_user_prefs(chat_id, {"awaiting_input": "chat"})
+        await _run_chat_question(query.message, chat_id, last_q, sync_first=True)
         return
 
     # ── Apply Presets ─────────────────────────────────────────────
@@ -789,69 +1021,6 @@ async def callback_handler(
             _render_settings_text(chat_id),
             reply_markup=_build_keyboard(chat_id, view="settings"),
         )
-        return
-
-    # ── Chat Mode Callbacks ───────────────────────────────────────
-    if data == "chat_scope:toggle":
-        scope = prefs.get("chat_scope", "selected")
-        new_scope = "all" if scope == "selected" else "selected"
-        update_user_prefs(chat_id, {"chat_scope": new_scope})
-        scope_text = "المجموعات المختارة" if new_scope == "selected" else "كل المجموعات المؤرشفة"
-        await _safe_edit(
-            query,
-            f"\u200F✅ تم تغيير نطاق البحث إلى: *{scope_text}*",
-            reply_markup=_build_keyboard(chat_id, view="chat"),
-        )
-        return
-
-    if data == "chat_clear":
-        from execution.chatbot import clear_chat_history
-        clear_chat_history(chat_id)
-        await query.message.reply_text("\u200F🧹 تم مسح ذاكرة المحادثة القصيرة بنجاح.")
-        return
-
-    if data == "chat_exit":
-        update_user_prefs(chat_id, {"awaiting_input": ""})
-        await _safe_edit(
-            query,
-            "\u200F🚪 تم الخروج من وضع المساعد والعودة للوحة التحكم.",
-            reply_markup=_build_keyboard(chat_id, view="main"),
-        )
-        return
-
-    if data == "chat_refresh":
-        from execution.chatbot import get_last_question, ask_chatbot
-        last_q = get_last_question(chat_id)
-        if not last_q:
-            await query.message.reply_text("\u200F⚠️ لا يوجد سؤال سابق لإعادة تحديثه.")
-            return
-
-        if _digest_lock.locked():
-            await query.message.reply_text("\u200F⏳ المزامنة قيد التنفيذ، يرجى الانتظار…")
-            return
-
-        await query.message.reply_text("\u200F🔄 جاري تحديث الرسائل من واتساب وإعادة الإجابة على سؤالك الأخير…")
-
-        def _qr(b):
-            send_photo(chat_id, b, "📱 امسح الرمز لتحديث الرسائل:")
-
-        try:
-            async with _digest_lock:
-                res = await asyncio.to_thread(
-                    ask_chatbot,
-                    chat_id,
-                    last_q,
-                    sync_first=True,
-                    qr_callback=_qr
-                )
-            ans = res["answer"]
-            await query.message.reply_text(
-                ans,
-                reply_markup=_build_keyboard(chat_id, view="chat"),
-                parse_mode="Markdown"
-            )
-        except Exception as exc:
-            await query.message.reply_text(f"❌ حدث خطأ أثناء التحديث: {exc}")
         return
 
     # ── Custom Numeric Prompts ────────────────────────────────────
@@ -1251,8 +1420,8 @@ async def _text_router_handler(
         _BTN_LAST_DIGEST: last_handler,
         _BTN_SETTINGS: settings_handler,
         _BTN_STATUS: status_handler,
-        _BTN_LOGIN_WA: login_wa_handler,
         _BTN_CHAT: chat_handler,
+        _BTN_LOGIN_WA: login_wa_handler,
     }
     if raw_text in button_dispatch:
         update_user_prefs(chat_id, {"awaiting_input": ""})
@@ -1285,6 +1454,29 @@ async def _text_router_handler(
 
     prefs = get_user_prefs(chat_id)
     awaiting = prefs.get("awaiting_input", "")
+    if awaiting == "chat":
+        if normalized_text in {
+            "خروج",
+            "إلغاء",
+            "الغاء",
+            "رجوع",
+            "إنهاء",
+            "انهاء",
+            "exit",
+            "cancel",
+            "quit",
+            "back",
+        }:
+            update_user_prefs(chat_id, {"awaiting_input": ""})
+            await update.message.reply_text(
+                "\u200F✅ تم الخروج من وضع المساعد الذكي.",
+                reply_markup=_build_main_reply_keyboard(),
+            )
+            await _send_dashboard(update.message, chat_id, view="main")
+            return
+        await _run_chat_question(update.message, chat_id, raw_text, sync_first=False)
+        return
+
     if awaiting == "message_limit":
         num = parse_arabic_int(raw_text)
         if num is None or num < MIN_MESSAGE_LIMIT or num > MAX_MESSAGE_LIMIT:
@@ -1320,52 +1512,16 @@ async def _text_router_handler(
         await _send_dashboard(update.message, chat_id, view="main")
         return
 
-    if awaiting == "chat":
-        from execution.chatbot import ask_chatbot
-        # Basic exit
-        if raw_text in ("خروج", "إلغاء", "رجوع", "exit", "cancel"):
-            update_user_prefs(chat_id, {"awaiting_input": ""})
-            await update.message.reply_text(
-                "\u200F🚪 تم الخروج من وضع المساعد والعودة للوحة التحكم.",
-                reply_markup=_build_main_reply_keyboard(),
-            )
-            return
-        
-        await update.message.reply_text("\u200F⏳ جاري البحث في أرشيف الرسائل وصياغة الإجابة…")
-        
-        # Use existing _digest_lock to avoid collision with digest run
-        try:
-            async with _digest_lock:
-                # Ask chatbot – will return Dict {answer, citations, sources, history_updated}
-                res = await asyncio.to_thread(
-                    ask_chatbot,
-                    chat_id,
-                    raw_text,
-                    scope=prefs.get("chat_scope", "selected")
-                )
-            
-            ans = res["answer"]
-            # Split chunks if too long
-            chunks = _chunk_text(ans, 4000)
-            for chunk in chunks:
-                await update.message.reply_text(
-                    chunk,
-                    reply_markup=_build_keyboard(chat_id, view="chat"),
-                    parse_mode="Markdown"
-                )
-        except Exception as exc:
-            await update.message.reply_text(f"\u200F❌ تعذّر الحصول على إجابة: {exc}")
-        return
-
     await update.message.reply_text(
         "\u200Fℹ️ *الأوامر والأزرار المتاحة:*\n\n"
         "\u200F• /start — القائمة الرئيسية والأزرار السريعة\n"
-        "\u200F• /chat — فتح وضع المساعد الذكي\n"
         "\u200F• /furat_digest — لوحة اختيار المجموعات والتلخيص (أو `/furat_digest 48h 60`)\n"
         "\u200F• /settings — ضبط الإعدادات المحفوظة\n"
         "\u200F• /limit 60 — تعيين عدد الرسائل لكل مجموعة\n"
         "\u200F• /tasks 8 — تحديد عدد النقاط والمهام (أو `auto`)\n"
         "\u200F• /types — اختيار نوع الرسائل المطلوب تلخيصها\n"
+        "\u200F• /chat — فتح المساعد الذكي للسؤال عن رسائل المجموعات\n"
+        "\u200F• /ask سؤالك — طرح سؤال مباشر للمساعد\n"
         "\u200F• /last — عرض آخر ملخص محفوظ فوراً\n"
         "\u200F• /status — حالة الخادم والجلسة والإعدادات\n"
         "\u200F• /login_wa — تسجيل دخول واتساب عبر QR\n"
@@ -1429,12 +1585,13 @@ async def post_init(app: Application) -> None:
     """Register Telegram slash-command menu and optional daily auto-digest task."""
     commands = [
         BotCommand("start", "اللوحة الرئيسية والأزرار السريعة"),
-        BotCommand("chat", "المساعد الذكي للأسئلة والأرشيف"),
         BotCommand("furat_digest", "لوحة اختيار المجموعات والتلخيص"),
         BotCommand("settings", "إعدادات عدد الرسائل والمهام"),
         BotCommand("limit", "تحديد عدد الرسائل لكل مجموعة"),
         BotCommand("tasks", "تحديد حد النقاط والمهام"),
         BotCommand("types", "تحديد نوع الرسائل المطلوب تلخيصها"),
+        BotCommand("chat", "اسأل المساعد عن رسائل المجموعات"),
+        BotCommand("ask", "طرح سؤال مباشر للمساعد"),
         BotCommand("last", "عرض آخر ملخص محفوظ"),
         BotCommand("status", "حالة الخادم وجلسة واتساب"),
         BotCommand("login_wa", "تسجيل دخول واتساب عبر QR"),
@@ -1640,12 +1797,13 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start_handler))
-    app.add_handler(CommandHandler("chat", chat_handler))
     app.add_handler(CommandHandler("furat_digest", furat_digest_handler))
     app.add_handler(CommandHandler("settings", settings_handler))
     app.add_handler(CommandHandler("limit", limit_handler))
     app.add_handler(CommandHandler("tasks", tasks_handler))
     app.add_handler(CommandHandler("types", types_handler))
+    app.add_handler(CommandHandler("chat", chat_handler))
+    app.add_handler(CommandHandler("ask", chat_handler))
     app.add_handler(CommandHandler("login_wa", login_wa_handler))
     app.add_handler(CommandHandler("status", status_handler))
     app.add_handler(CommandHandler("last", last_handler))
